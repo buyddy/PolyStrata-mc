@@ -70,6 +70,39 @@ inline bool alloc_mapped(size_t bytes, void** h, void** d) {
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
 
+// A host buffer the drafter writes (or reads) and the device reads (or writes): mapped host memory where the runtime
+// has it; where it does not (the macuda shim on an Intel Mac, whose pinned memory has no device mapping) a pinned host
+// buffer plus a device buffer, and *copies is set: the caller then moves the bytes with explicit copies (push / pull)
+// at the points where the mapped buffer would have been read.  *d is a separate allocation only then.
+inline bool alloc_host_dev(size_t bytes, void** h, void** d, bool* copies) {
+    *h = nullptr;
+    *d = nullptr;
+    if (alloc_mapped(bytes, h, d)) {
+        *copies = false;
+        return true;
+    }
+    (void) cudaGetLastError();
+    if (*h) {
+        cudaFreeHost(*h);
+        *h = nullptr;
+    }
+    if (cudaMallocHost(h, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        *h = nullptr;
+        return false;
+    }
+    std::memset(*h, 0, bytes);
+    if (cudaMalloc(d, bytes) != cudaSuccess || cudaMemset(*d, 0, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFreeHost(*h);
+        *h = nullptr;
+        *d = nullptr;
+        return false;
+    }
+    *copies = true;
+    return true;
+}
+
 inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
 // ============================================================================
@@ -2541,6 +2574,10 @@ struct DFlash2Drafter::Impl {
     //   [18]     ring epoch
     //   [24..31] block token ids (anchor, mask, ..., mask)
     int32_t* d_meta = nullptr;
+    bool host_copies = false;    // h_meta / h_out / h_anchor_emb are not mapped: explicit copies (alloc_host_dev)
+    void push_meta(cudaStream_t s) {
+        if (host_copies) cudaMemcpyAsync(m_meta, h_meta, 32 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    }
     int32_t* h_meta = nullptr;   // mapped host
     int32_t* m_meta = nullptr;   // device alias
     int32_t* h_out = nullptr;    // mapped host: [0..15] tokens, [16..31] probs
@@ -2634,6 +2671,7 @@ struct DFlash2Drafter::Impl {
         mask_emb_dev = nullptr;
         if (h_anchor_emb) {
             cudaFreeHost(h_anchor_emb);
+            if (host_copies) fr(m_anchor_emb);
             h_anchor_emb = nullptr;
             m_anchor_emb = nullptr;
         }
@@ -2645,11 +2683,13 @@ struct DFlash2Drafter::Impl {
         d_meta = nullptr;
         if (h_meta) {
             cudaFreeHost(h_meta);
+            if (host_copies) fr(m_meta);
             h_meta = nullptr;
             m_meta = nullptr;
         }
         if (h_out) {
             cudaFreeHost(h_out);
+            if (host_copies) fr(out_tok);
             h_out = nullptr;
             out_tok = nullptr;
             out_prob = nullptr;
@@ -3516,6 +3556,11 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     if (const char* e = std::getenv("STRATA_POLY_DF2_BF16_F32"); e && *e) impl_->bf16_f32 = (e[0] != '0');
     impl_->fork_default = true;
 #endif
+#if defined(STRATA_ENABLE_MACUDA)
+    // The macuda shim records one stream into a graph: the forked stream's work would run during the capture and never
+    // again (measured: an MMU fault while the drafter's graphs were prepared). One stream, as Metal.
+    impl_->fork_default = false;
+#endif
     if (const char* e = std::getenv("STRATA_POLY_DF2_FORK"); e && *e) impl_->fork_default = (e[0] == '1');
     if (const char* e = std::getenv("STRATA_DF2_GEMM"); e && *e) {
         const int v = std::atoi(e);
@@ -3779,14 +3824,15 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
 
     void* hd = nullptr;
     void* dd = nullptr;
-    if (!alloc_mapped(32 * sizeof(int32_t), &hd, &dd)) {
+    if (!alloc_host_dev(32 * sizeof(int32_t), &hd, &dd, &impl_->host_copies)) {
         err = "dflash2_poly: mapped meta allocation failed";
         impl_->release_all();
         return false;
     }
     impl_->h_meta = static_cast<int32_t*>(hd);
     impl_->m_meta = static_cast<int32_t*>(dd);
-    if (!alloc_mapped(64 * sizeof(int32_t), &hd, &dd)) {
+    bool out_copies = false;
+    if (!alloc_host_dev(64 * sizeof(int32_t), &hd, &dd, &out_copies) || out_copies != impl_->host_copies) {
         err = "dflash2_poly: mapped output allocation failed";
         impl_->release_all();
         return false;
@@ -3888,7 +3934,8 @@ bool DFlash2Drafter::bind_host_embed(HostEmbedFn fn, std::string& err) {
     if (!impl_->h_anchor_emb) {
         void* hd = nullptr;
         void* dd = nullptr;
-        if (!alloc_mapped(N * sizeof(float), &hd, &dd)) {
+        bool emb_copies = false;
+        if (!alloc_host_dev(N * sizeof(float), &hd, &dd, &emb_copies) || emb_copies != impl_->host_copies) {
             err = "dflash2_poly: failed allocating mapped anchor embedding buffer";
             return false;
         }
@@ -4048,6 +4095,7 @@ bool DFlash2Drafter::context_async(const float* taps_dev, int64_t n, int64_t pos
     const OnDevice on_dev(impl_->device);
     for (int i = 0; i < (int) n; ++i) impl_->h_meta[i] = (int32_t) (pos0 + i);
     impl_->h_meta[18] = impl_->epoch;
+    impl_->push_meta(impl_->cs);
     copy_i32_kernel<<<1, 32, 0, impl_->cs>>>(impl_->d_meta, impl_->m_meta, 32);
     if (!impl_->record_context(taps_dev, (int) n, impl_->cs, err, true)) return false;
     impl_->ctx_pending = true;
@@ -4085,6 +4133,7 @@ bool DFlash2Drafter::context(const float* taps_dev, int64_t n, int64_t pos0, std
     }
 
     impl_->h_meta[18] = impl_->epoch;
+    impl_->push_meta(impl_->cs);
     copy_i32_kernel<<<1, 32, 0, impl_->cs>>>(impl_->d_meta, impl_->m_meta, 32);
 
     if (n > kMaxRows && impl_->ensure_ctx_batch()) {
@@ -4118,7 +4167,8 @@ bool DFlash2Drafter::context(const float* taps_dev, int64_t n, int64_t pos0, std
             const int m = (int) std::min<int64_t>(kMaxRows, n - off);
             for (int i = 0; i < m; ++i) impl_->h_meta[i] = (int32_t) (pos0 + off + i);
             impl_->h_meta[18] = impl_->epoch;
-            copy_i32_kernel<<<1, 32, 0, impl_->cs>>>(impl_->d_meta, impl_->m_meta, 32);
+            impl_->push_meta(impl_->cs);
+    copy_i32_kernel<<<1, 32, 0, impl_->cs>>>(impl_->d_meta, impl_->m_meta, 32);
             if (!impl_->record_context(taps_dev + off * (int64_t) tap_n, m, impl_->cs, err, true)) return false;
             if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
                 err = std::string("dflash2_poly: context sync: ") + cudaGetErrorString(cudaGetLastError());
@@ -4195,7 +4245,11 @@ bool DFlash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0
 
     if (impl_->embed_kind == Impl::EmbedKind::kHostFn) {
         impl_->host_embed_fn(anchor, impl_->h_anchor_emb);
+        if (impl_->host_copies)
+            cudaMemcpyAsync(impl_->m_anchor_emb, impl_->h_anchor_emb, (size_t) impl_->cfg.hidden_size * sizeof(float),
+                            cudaMemcpyHostToDevice, impl_->cs);
     }
+    impl_->push_meta(impl_->cs);   // the graph's (or round's) first kernel copies m_meta into d_meta
 
     const bool use_graph = impl_->graphs_on && (n_new == 0 || taps_dev != nullptr);
     if (use_graph) {
@@ -4235,6 +4289,10 @@ bool DFlash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     const cudaError_t se = cudaStreamSynchronize(impl_->cs);
     if (se != cudaSuccess) {
         err = std::string("dflash2_poly: draft sync: ") + cudaGetErrorString(se);
+        return false;
+    }
+    if (impl_->host_copies && cudaMemcpy(impl_->h_out, impl_->out_tok, 32 * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = std::string("dflash2_poly: draft output copy: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     const float* hp = reinterpret_cast<const float*>(impl_->h_out) + 16;
