@@ -35,6 +35,7 @@ td.log
 # created by terminal/setup.py on the user's machine
 /terminal/.venv/
 /.venv/
+/.macuda/
 /terminal/build/
 /build/
 /engine/third_party/llama.cpp*
@@ -129,3 +130,7 @@ node_modules/
 /build-vision-spark/
 /terminal/.venv-build/
 /.venv-build/
+
+# The vendored macuda shim (third_party/intel-mac-cuda, the Intel Mac build): its build/ folder holds the scripts the shim is
+# built with, and the shim's own .gitignore keeps the build outputs out of git
+!/third_party/intel-mac-cuda/vendor/macuda/cuda-shim/build/

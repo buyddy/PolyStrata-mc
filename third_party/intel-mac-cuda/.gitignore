@@ -1,0 +1,8 @@
+# Produced or fetched while the shim builds (the rules intel-mac-cuda keeps at its top level for this tree)
+/vendor/macuda/cuda-shim/libtinynv/test/
+/vendor/macuda/cuda-shim/spike/*
+!/vendor/macuda/cuda-shim/spike/tinycudart_compat.h
+/vendor/macuda/cuda-shim/libtinynv/tools/*
+!/vendor/macuda/cuda-shim/libtinynv/tools/fetch_nv_headers.sh
+!/vendor/macuda/cuda-shim/libtinynv/tools/SHA256SUMS
+!/vendor/macuda/cuda-shim/libtinynv/tools/tinynv_smi.c
