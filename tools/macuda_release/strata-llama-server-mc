@@ -1,0 +1,20 @@
+#!/bin/sh
+# ToshLLM's "External llama-server path" for PolyStrata-mc (see toshllm_launch.py). Works from the installed release
+# (bin/strata-llama-server-mc) and from a checkout (tools/macuda_release/strata-llama-server-mc, with terminal/.venv).
+set -eu
+self=$0
+while [ -L "$self" ]; do
+    target=$(readlink "$self")
+    case "$target" in /*) self=$target ;; *) self=$(dirname "$self")/$target ;; esac
+done
+here=$(CDPATH= cd -- "$(dirname "$self")" && pwd -P)
+if [ -f "$here/toshllm_launch.py" ]; then
+    python="$here/../../terminal/.venv/bin/python"
+    launcher="$here/toshllm_launch.py"
+    [ -x "$python" ] || { echo "strata-llama-server-mc: no terminal/.venv in this checkout (run setup first)" >&2; exit 1; }
+else
+    python="$here/../venv/bin/python"
+    launcher="$here/../lib/toshllm_launch.py"
+    [ -x "$python" ] || { echo "strata-llama-server-mc: $here/../venv is missing; run install.sh again" >&2; exit 1; }
+fi
+exec "$python" -I "$launcher" "$@"
