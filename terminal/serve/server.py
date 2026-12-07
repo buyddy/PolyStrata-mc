@@ -694,7 +694,13 @@ def echo_requests(log_path: str, offset: int) -> None:
     process's output - a tray, llama-swap - has no per-request numbers. This re-states the engine's line with the
     total the two times make: `request prompt P cached C output O prompt_read R ms total S ms prefill X tok/s decode Y
     tok/s` (prompt_read: the time the engine spent reading the prompt's new tokens, not a time to first token).
+
+    STRATA_REQUEST_LINES=llama writes the same numbers as llama-server's `slot print_timing:` lines instead (prompt eval
+    time, eval time, total time and, with drafts, draft acceptance), for a supervisor that reads llama-server's output,
+    such as ToshLLM's external engine.
     """
+    llama = os.environ.get("STRATA_REQUEST_LINES", "").strip().lower() == "llama"
+    task = 0
     with open(log_path, "r", encoding="utf-8", errors="replace") as f:
         f.seek(offset)
         while True:
@@ -703,7 +709,10 @@ def echo_requests(log_path: str, offset: int) -> None:
                 time.sleep(0.2)
                 continue
             m = ENGINE_REQUEST.search(line)
-            if m:
+            if m and llama:
+                print(llama_timing_lines(m, task), flush=True)
+                task += 1
+            elif m:
                 read_ms, gen_ms = float(m["read"]), float(m["gen_ms"])
                 drafts = ""
                 if m["drafts_accepted"]:                       # the engine had MTP drafts on this request
@@ -711,6 +720,24 @@ def echo_requests(log_path: str, offset: int) -> None:
                 print("[strata] request prompt %s cached %s output %s prompt_read %.0f ms total %.0f ms prefill %s "
                       "tok/s decode %s tok/s%s" % (m["prompt"], m["reused"], m["gen"], read_ms, read_ms + gen_ms, m["pp"],
                                                  m["tg"], drafts), flush=True)
+
+
+def llama_timing_lines(m, task: int) -> str:
+    """One engine summary (an ENGINE_REQUEST match) as llama-server's end-of-request `slot print_timing:` lines."""
+    read_n = int(m["prompt"]) - int(m["reused"])
+    read_ms, gen_n, gen_ms = float(m["read"]), int(m["gen"]), float(m["gen_ms"])
+    head = "slot print_timing: id  0 | task %d | " % task
+
+    def timing(name, ms, n):
+        return "%s%16s = %10.2f ms / %5d tokens (%8.2f ms per token, %8.2f tokens per second)" % (
+            head, name, ms, n, ms / n if n else 0.0, n * 1000.0 / ms if ms > 0 else 0.0)
+
+    lines = [timing("prompt eval time", read_ms, read_n), timing("eval time", gen_ms, gen_n),
+             "%s%16s = %10.2f ms / %5d tokens" % (head, "total time", read_ms + gen_ms, read_n + gen_n)]
+    if m["drafts_accepted"] and int(m["drafts_offered"]):
+        acc, off = int(m["drafts_accepted"]), int(m["drafts_offered"])
+        lines.append("%sdraft acceptance = %.5f (%5d accepted / %5d generated)" % (head, acc / off, acc, off))
+    return "\n".join(lines)
 
 
 OPENS_BROWSER = False        # set in main() when the server was started with --open: only then may a message say a browser opens

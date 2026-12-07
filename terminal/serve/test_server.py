@@ -287,6 +287,38 @@ class EchoRequests(unittest.TestCase):
             "[strata] request prompt 98 cached 90 output 12 prompt_read 4 ms total 100 ms prefill 2000.0 tok/s "
             "decode 125.0 tok/s, drafts accepted 9 of 11"])
 
+    def test_llama_server_format(self):
+        """STRATA_REQUEST_LINES=llama: llama-server's print_timing lines, for a supervisor that parses those."""
+        from serve import server
+        log = ("strata serve: prompt 8044 tokens = 0 reused + 8044 read in 3039 ms (2647.0 tok/s), 512 generated in "
+               "3298 ms (155.2 tok/s), drafts accepted 247 of 364\n"
+               "strata serve: prompt 64 tokens = 0 reused + 64 read in 16 ms (4000.0 tok/s), 8 generated in 80 ms "
+               "(100.0 tok/s)\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "engine.log"
+            path.write_text(log, encoding="utf-8")
+            out = io.StringIO()
+
+            def at_end(_):
+                raise _Reached
+
+            with contextlib.redirect_stdout(out), mock.patch.object(server, "time", SimpleNamespace(sleep=at_end)), \
+                    mock.patch.dict(os.environ, {"STRATA_REQUEST_LINES": "llama"}):
+                with self.assertRaises(_Reached):
+                    server.echo_requests(str(path), 0)
+        self.assertEqual(out.getvalue().splitlines(), [
+            "slot print_timing: id  0 | task 0 | prompt eval time =    3039.00 ms /  8044 tokens (    0.38 ms per token, "
+            " 2646.92 tokens per second)",
+            "slot print_timing: id  0 | task 0 |        eval time =    3298.00 ms /   512 tokens (    6.44 ms per token, "
+            "  155.25 tokens per second)",
+            "slot print_timing: id  0 | task 0 |       total time =    6337.00 ms /  8556 tokens",
+            "slot print_timing: id  0 | task 0 | draft acceptance = 0.67857 (  247 accepted /   364 generated)",
+            "slot print_timing: id  0 | task 1 | prompt eval time =      16.00 ms /    64 tokens (    0.25 ms per token, "
+            " 4000.00 tokens per second)",
+            "slot print_timing: id  0 | task 1 |        eval time =      80.00 ms /     8 tokens (   10.00 ms per token, "
+            "  100.00 tokens per second)",
+            "slot print_timing: id  0 | task 1 |       total time =      96.00 ms /    72 tokens"])
+
 
 class FitMaxTokens(unittest.TestCase):
     """PR #24: --fit-max-tokens clamps an explicit budget that overshoots the context instead of a 400."""
