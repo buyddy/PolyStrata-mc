@@ -1,6 +1,11 @@
-<h1 align="center">PolyStrata</h1>
+<h1 align="center">PolyStrata-mc</h1>
 
 **English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md)
+
+> **PolyStrata-mc** is a fork of [PolyStrata](https://github.com/simplexai-labs/PolyStrata) that adds one platform:
+> an NVIDIA RTX card in an Intel Mac or Hackintosh, through [intel-mac-cuda](https://github.com/buyddy/intel-mac-cuda).
+> How to build and run it, what was measured and what changed: **[docs/MAC_INTEL_CUDA.md](docs/MAC_INTEL_CUDA.md)**.
+> Everything else is PolyStrata's, and the rest of this page is its own README.
 
 <p align="center"><b>Run large AI models on your own PC</b><br>
 Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder, MiniCPM-V and Kolibri 1 · free and open source</p>
