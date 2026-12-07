@@ -43,23 +43,28 @@ inline void store_kind4(device void* out, ulong idx4, float4 v, int kind) {
     }
 }
 
-// threadgroup-wide sum / max of one float per thread (threads a multiple of 32, at most 1024)
+// The SIMD-group width the kernels are compiled for: 32 on Apple GPUs, 64 on an Intel Mac's Radeon (the host compiles the library with VIT_SW set to
+// the device's threadExecutionWidth when it is not 32).
+#ifndef VIT_SW
+#define VIT_SW 32
+#endif
+// threadgroup-wide sum / max of one float per thread (threads a multiple of VIT_SW, at most 1024)
 inline float tg_sum(float v, threadgroup float* red, ushort tid, ushort nt) {
     v = simd_sum(v);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if ((tid & 31) == 0) red[tid >> 5] = v;
+    if ((tid % VIT_SW) == 0) red[tid / VIT_SW] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const ushort nw = (nt + 31) / 32;
-    v = (tid & 31) < nw ? red[tid & 31] : 0.0f;
+    const ushort nw = (nt + VIT_SW - 1) / VIT_SW;
+    v = (tid % VIT_SW) < nw ? red[tid % VIT_SW] : 0.0f;
     return simd_sum(v);
 }
 inline float tg_max(float v, threadgroup float* red, ushort tid, ushort nt) {
     v = simd_max(v);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if ((tid & 31) == 0) red[tid >> 5] = v;
+    if ((tid % VIT_SW) == 0) red[tid / VIT_SW] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const ushort nw = (nt + 31) / 32;
-    v = (tid & 31) < nw ? red[tid & 31] : -FLT_MAX;
+    const ushort nw = (nt + VIT_SW - 1) / VIT_SW;
+    v = (tid % VIT_SW) < nw ? red[tid % VIT_SW] : -FLT_MAX;
     return simd_max(v);
 }
 
@@ -530,13 +535,13 @@ kernel void vk_patches(device const float* chw [[buffer(0)]], device float* out 
 
 struct ViTFlashArgs { int N, D, H, HD; };
 // Plain simdgroup-per-query FlashAttention fallback (no MPP needed, zero d_S/d_P allocation, HD <= 128).
-// Grid (ceil(N / 8), H, 1), 256 threads (8 simdgroups of 32 threads, 1 simdgroup per query row).
+// Grid (ceil(N / (256 / VIT_SW)), H, 1), 256 threads (one SIMD group per query row: 8 of 32 lanes, or 4 of 64 on a Radeon).
 kernel void vk_flash_attn(device const half* Q [[buffer(0)]], device const half* K [[buffer(1)]],
                           device const half* V [[buffer(2)]], device float* out [[buffer(3)]],
                           constant ViTFlashArgs& a [[buffer(15)]], uint2 tg [[threadgroup_position_in_grid]],
                           ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                           ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int QB = 8, KC = 32;
+    constexpr int QB = 256 / VIT_SW, KC = 32, NK = 128 / VIT_SW;   // a SIMD group a query row; lane + k * VIT_SW its columns
     threadgroup half Ks[KC * 128], Vs[KC * 128];
     const int h = int(tg.y), q_row = int(tg.x) * QB + int(sg), col = h * a.HD;
     const bool valid_q = q_row < a.N;
@@ -544,8 +549,8 @@ kernel void vk_flash_attn(device const half* Q [[buffer(0)]], device const half*
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (valid_q) {
         device const half* qp = Q + ulong(q_row) * a.D + col;
-        for (int k = 0; k < 4; ++k) {
-            const int d = int(lane) + k * 32;
+        for (int k = 0; k < NK; ++k) {
+            const int d = int(lane) + k * VIT_SW;
             if (d < a.HD) qreg[k] = float(qp[d]);
         }
     }
@@ -564,8 +569,8 @@ kernel void vk_flash_attn(device const half* Q [[buffer(0)]], device const half*
             float mmax = mrun;
             for (int c = 0; c < nc; ++c) {
                 float psum = 0.0f;
-                for (int k = 0; k < 4; ++k) {
-                    const int d = int(lane) + k * 32;
+                for (int k = 0; k < NK; ++k) {
+                    const int d = int(lane) + k * VIT_SW;
                     if (d < a.HD) psum = fma(qreg[k], float(Ks[c * 128 + d]), psum);
                 }
                 const float s = simd_sum(psum);
@@ -574,12 +579,12 @@ kernel void vk_flash_attn(device const half* Q [[buffer(0)]], device const half*
             }
             const float fac = mrun == -INFINITY ? 0.0f : precise::exp(mrun - mmax);
             lsum *= fac;
-            for (int k = 0; k < 4; ++k) acc[k] *= fac;
+            for (int k = 0; k < NK; ++k) acc[k] *= fac;
             for (int c = 0; c < nc; ++c) {
                 const float w = precise::exp(sc[c] - mmax);
                 lsum += w;
-                for (int k = 0; k < 4; ++k) {
-                    const int d = int(lane) + k * 32;
+                for (int k = 0; k < NK; ++k) {
+                    const int d = int(lane) + k * VIT_SW;
                     if (d < a.HD) acc[k] = fma(w, float(Vs[c * 128 + d]), acc[k]);
                 }
             }
@@ -590,12 +595,170 @@ kernel void vk_flash_attn(device const half* Q [[buffer(0)]], device const half*
     if (valid_q) {
         device float* op = out + ulong(q_row) * a.D + col;
         const float inv = 1.0f / lsum;
-        for (int k = 0; k < 4; ++k) {
-            const int d = int(lane) + k * 32;
+        for (int k = 0; k < NK; ++k) {
+            const int d = int(lane) + k * VIT_SW;
             if (d < a.HD) op[d] = acc[k] * inv;
         }
     }
 }
+
+// Tiled FlashAttention for a GPU whose SIMD groups are 64 wide (an Intel Mac's Radeon), where vk_flash_attn's reduction a key is
+// the cost.  A group of 256 threads takes 64 queries of one head against the keys 64 at a time: 16 lanes share 4 query rows, each lane
+// works out whole dot products of 4 keys (float sums) and the online softmax reduces over the 16 lanes once a block, not once a key.
+// K, then V, pass through the same threadgroup rows; P is held as F16 (as the products' path holds it).  Q comes scaled.
+// Grid (ceil(N / 64), H, 1), 256 threads.  HD even, at most 80 (the threadgroup memory).
+template <int HD>
+kernel void vk_flash_attn_tile(device const half* Q [[buffer(0)]], device const half* K [[buffer(1)]],
+                               device const half* V [[buffer(2)]], device float* out [[buffer(3)]],
+                               constant ViTFlashArgs& a [[buffer(15)]], uint2 tg [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int BQ = 64, BK = 64, LG = 16, RG = 256 / LG, NR = BQ / RG, NC = BK / LG, ND = (HD + LG - 1) / LG;
+    constexpr int SQ = HD + 4, SP = BK + 2;      // row strides in halves, off the bank period
+    threadgroup half Qs[BQ * SQ];
+    threadgroup half KVs[BK * SQ];
+    threadgroup half Ps[BQ * SP];
+    const int lane = int(tid) % LG, rg = int(tid) / LG;    // rows rg + RG * r, keys lane + LG * c, output columns lane + LG * dd
+    const int q0 = int(tg.x) * BQ, col = int(tg.y) * a.HD;
+    for (int i = tid; i < BQ * HD; i += 256) {
+        const int r = i / HD, d = i % HD;
+        Qs[r * SQ + d] = q0 + r < a.N ? Q[ulong(q0 + r) * a.D + col + d] : half(0.0h);
+    }
+    float mrun[NR], lsum[NR], acc[NR][ND];
+    for (int r = 0; r < NR; ++r) {
+        mrun[r] = -INFINITY;
+        lsum[r] = 0.0f;
+        for (int dd = 0; dd < ND; ++dd) acc[r][dd] = 0.0f;
+    }
+    for (int k0 = 0; k0 < a.N; k0 += BK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);      // the previous block's V is read
+        for (int i = tid; i < BK * HD; i += 256) {
+            const int r = i / HD, d = i % HD;
+            KVs[r * SQ + d] = k0 + r < a.N ? K[ulong(k0 + r) * a.D + col + d] : half(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float s[NR][NC];
+        for (int r = 0; r < NR; ++r)
+            for (int c = 0; c < NC; ++c) s[r][c] = 0.0f;
+        for (int d = 0; d < HD; d += 2) {
+            float2 qv[NR], kv[NC];
+            for (int r = 0; r < NR; ++r) qv[r] = float2(*(threadgroup const half2*) (Qs + (rg + RG * r) * SQ + d));
+            for (int c = 0; c < NC; ++c) kv[c] = float2(*(threadgroup const half2*) (KVs + (lane + LG * c) * SQ + d));
+            for (int r = 0; r < NR; ++r)
+                for (int c = 0; c < NC; ++c) s[r][c] = fma(qv[r].x, kv[c].x, fma(qv[r].y, kv[c].y, s[r][c]));
+        }
+        for (int r = 0; r < NR; ++r) {
+            float mx = -INFINITY;
+            for (int c = 0; c < NC; ++c) {
+                if (k0 + lane + LG * c >= a.N) s[r][c] = -INFINITY;
+                mx = fmax(mx, s[r][c]);
+            }
+            for (ushort o = 1; o < LG; o <<= 1) mx = fmax(mx, simd_shuffle_xor(mx, o));
+            const float mn = fmax(mrun[r], mx);                  // finite: key k0 is in every block
+            const float fac = precise::exp(mrun[r] - mn);
+            float ls = 0.0f;
+            for (int c = 0; c < NC; ++c) {
+                const float w = precise::exp(s[r][c] - mn);
+                Ps[(rg + RG * r) * SP + lane + LG * c] = half(w);
+                ls += w;
+            }
+            for (ushort o = 1; o < LG; o <<= 1) ls += simd_shuffle_xor(ls, o);
+            lsum[r] = lsum[r] * fac + ls;
+            mrun[r] = mn;
+            for (int dd = 0; dd < ND; ++dd) acc[r][dd] *= fac;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);      // K read and P written
+        for (int i = tid; i < BK * HD; i += 256) {
+            const int r = i / HD, d = i % HD;
+            KVs[r * SQ + d] = k0 + r < a.N ? V[ulong(k0 + r) * a.D + col + d] : half(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int nk = min(BK, a.N - k0);
+        for (int j = 0; j < nk; ++j) {
+            float vv[ND];
+            for (int dd = 0; dd < ND; ++dd) {
+                const int d = lane + LG * dd;
+                vv[dd] = (HD % LG == 0 || d < HD) ? float(KVs[j * SQ + d]) : 0.0f;
+            }
+            for (int r = 0; r < NR; ++r) {
+                const float p = float(Ps[(rg + RG * r) * SP + j]);
+                for (int dd = 0; dd < ND; ++dd) acc[r][dd] = fma(p, vv[dd], acc[r][dd]);
+            }
+        }
+    }
+    for (int r = 0; r < NR; ++r) {
+        const int q = q0 + rg + RG * r;
+        if (q >= a.N) continue;
+        device float* op = out + ulong(q) * a.D + col;
+        const float inv = 1.0f / lsum[r];
+        for (int dd = 0; dd < ND; ++dd) {
+            const int d = lane + LG * dd;
+            if (HD % LG == 0 || d < HD) op[d] = acc[r][dd] * inv;
+        }
+    }
+}
+template [[host_name("vk_flash_attn_tile_64")]] kernel decltype(vk_flash_attn_tile<64>) vk_flash_attn_tile<64>;
+template [[host_name("vk_flash_attn_tile_72")]] kernel decltype(vk_flash_attn_tile<72>) vk_flash_attn_tile<72>;
+template [[host_name("vk_flash_attn_tile_80")]] kernel decltype(vk_flash_attn_tile<80>) vk_flash_attn_tile<80>;
+
+// vk_gemm without simdgroup matrices, for a GPU that has none (an Intel Mac's Radeon: no MTLGPUFamilyApple7).  The same tile, grid and 128 threads; a thread
+// keeps 8 rows x 4 columns of the 64 x 64 tile in registers.  pipe() takes it when vk_gemm's own pipeline cannot be made.
+template <typename TI, typename TO, bool WN>
+kernel void vk_gemm_nm(device const TI* X0 [[buffer(0)]], device const TI* W0 [[buffer(1)]], device TO* Y0 [[buffer(2)]], constant GemmArgs& a [[buffer(15)]],
+                       uint3 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup float As[64 * 33];   // [64 rows][32 k], padded
+    threadgroup float Bs[32 * 65];   // [32 k][64 out], padded
+    device const TI* X = X0 + a.sx * tgp.z;
+    device const TI* W = W0 + a.sw * tgp.z;
+    device TO* Y = Y0 + a.sy * tgp.z;
+    const uint o0 = tgp.x * 64u, r0 = tgp.y * 64u;
+    const uint tr = (uint(tid) >> 4) * 8u, tc = (uint(tid) & 15u) * 4u;
+    float acc[8][4];
+    for (int i = 0; i < 8; ++i)
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    for (uint k0 = 0; k0 < a.in; k0 += 32u) {
+        for (uint idx = tid; idx < 2048u; idx += 128u) {
+            const uint r = idx >> 5, kk = idx & 31u;
+            const uint gr = r0 + r, gk = k0 + kk;
+            As[r * 33u + kk] = (gr < a.rows && gk < a.in) ? ld_e<TI>(X, ulong(gr) * a.ldx + gk) : 0.0f;
+        }
+        if (!WN) {
+            for (uint idx = tid; idx < 2048u; idx += 128u) {
+                const uint o = idx >> 5, kk = idx & 31u;
+                const uint go = o0 + o, gk = k0 + kk;
+                Bs[kk * 65u + o] = (go < a.out && gk < a.in) ? ld_e<TI>(W, ulong(go) * a.ldw + gk) : 0.0f;
+            }
+        } else {
+            for (uint idx = tid; idx < 2048u; idx += 128u) {
+                const uint kk = idx >> 6, o = idx & 63u;
+                const uint go = o0 + o, gk = k0 + kk;
+                Bs[kk * 65u + o] = (go < a.out && gk < a.in) ? ld_e<TI>(W, ulong(gk) * a.ldw + go) : 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < 32u; ++kk) {
+            float b[4];
+            for (uint j = 0; j < 4u; ++j) b[j] = Bs[kk * 65u + tc + j];
+            for (uint i = 0; i < 8u; ++i) {
+                const float av = As[(tr + i) * 33u + kk];
+                for (uint j = 0; j < 4u; ++j) acc[i][j] = fma(av, b[j], acc[i][j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 8u; ++i) {
+        const uint gr = r0 + tr + i;
+        if (gr >= a.rows) break;
+        for (uint j = 0; j < 4u; ++j) {
+            const uint go = o0 + tc + j;
+            if (go < a.out) st_e<TO>(Y, ulong(gr) * a.ldy + go, acc[i][j]);
+        }
+    }
+}
+template [[host_name("vk_gemm_f32_nm")]] kernel decltype(vk_gemm_nm<float, float, false>) vk_gemm_nm<float, float, false>;
+template [[host_name("vk_gemm_f16_nm")]] kernel decltype(vk_gemm_nm<half, float, false>) vk_gemm_nm<half, float, false>;
+template [[host_name("vk_gemm_bf16_nm")]] kernel decltype(vk_gemm_nm<ushort, float, false>) vk_gemm_nm<ushort, float, false>;
+template [[host_name("vk_gemm_s_nm")]] kernel decltype(vk_gemm_nm<half, half, false>) vk_gemm_nm<half, half, false>;
+template [[host_name("vk_gemm_pv_nm")]] kernel decltype(vk_gemm_nm<half, float, true>) vk_gemm_nm<half, float, true>;
 
 // weight products: 16-bit (or float32) X and W, float32 Y
 template [[host_name("vk_gemm_f32")]] kernel decltype(vk_gemm<float, float, false>) vk_gemm<float, float, false>;
@@ -861,7 +1024,7 @@ kernel void vk_mini_qkv(device const float* y [[buffer(0)]], device const float*
 }
 struct WindowArgs { int pw, heads, hd; };
 // The window merger's attention: softmax(q k^T) v inside each 2x2 window of a pw-wide patch grid (q scaled), F16 [N][D] in, float32 ctx [N][D] out.
-// A group a window, a simdgroup a head (32 * heads threads).
+// A group a window, a SIMD group a head (VIT_SW * heads threads).
 kernel void vk_window_attn(device const half* q [[buffer(0)]], device const half* k [[buffer(1)]], device const half* v [[buffer(2)]],
                            device float* ctx [[buffer(3)]], constant WindowArgs& a [[buffer(15)]], uint w [[threadgroup_position_in_grid]],
                            ushort h [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
@@ -874,7 +1037,7 @@ kernel void vk_window_attn(device const half* q [[buffer(0)]], device const half
         float s[4];
         for (int b = 0; b < 4; ++b) {
             float acc = 0.0f;
-            for (int d = lane; d < a.hd; d += 32) acc += float(q[at[r] * D + col + d]) * float(k[at[b] * D + col + d]);
+            for (int d = lane; d < a.hd; d += VIT_SW) acc += float(q[at[r] * D + col + d]) * float(k[at[b] * D + col + d]);
             s[b] = simd_sum(acc);
         }
         const float mx = fmax(fmax(s[0], s[1]), fmax(s[2], s[3]));
@@ -883,7 +1046,7 @@ kernel void vk_window_attn(device const half* q [[buffer(0)]], device const half
             s[b] = precise::exp(s[b] - mx);
             sum += s[b];
         }
-        for (int d = lane; d < a.hd; d += 32) {
+        for (int d = lane; d < a.hd; d += VIT_SW) {
             float acc = 0.0f;
             for (int b = 0; b < 4; ++b) acc += s[b] * float(v[at[b] * D + col + d]);
             ctx[at[r] * D + col + d] = acc / sum;

@@ -116,6 +116,8 @@ float host_f16_to_f32(uint16_t u) {
 }  // namespace
 
 struct VitGpuImpl {
+    bool managed = false;   // a GPU with its own memory (not unified): buffers in Managed storage, a copy in VRAM (Shared would be read over PCIe)
+    int sw = 32;    // the GPU's SIMD-group width (threadExecutionWidth): the kernels are compiled for it (VIT_SW)
     VitGeometry g;
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
@@ -146,6 +148,7 @@ struct VitGpuImpl {
 
     // the product kernels chosen at load (the self-test): tensor op or plain, per product
     bool mpp_bf16 = false, mpp_f16 = false, mpp_s = false, mpp_pv = false, mpp_f32 = false, mpp_fa = false, use_fa = false;
+    bool fa_tile = false;   // attend_fa() through vk_flash_attn_tile_<HD> (a 64-lane GPU)
 
     int cap_patches = 0;
     // work buffers (as vit_gpu.cu): d_x residual [N][D]; d_ctx context [N][D] (also the patch matrix, and the projector's output at the end); d_y one
@@ -182,6 +185,7 @@ struct VitGpuImpl {
     id<MTLBuffer> d_file = nil;
     uint64_t file_data = 0;      // the file offset of its tensor data
     void map_file(const Gguf& gg) {
+        if (managed) return;     // a discrete GPU would read the mapped file over PCIe at every product: the weights are copied to VRAM instead
         const int fd = ::open(gg.path().c_str(), O_RDONLY);
         if (fd < 0) return;
         const size_t page = (size_t) getpagesize();
@@ -202,15 +206,30 @@ struct VitGpuImpl {
     }
 
     id<MTLBuffer> buf(size_t n_bytes, bool weight, std::string& err) {
-        id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(n_bytes, 16) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(n_bytes, 16)
+                                           options:managed ? MTLResourceStorageModeManaged : MTLResourceStorageModeShared];
         if (!b) { err = "GPU memory: no buffer of " + std::to_string(n_bytes) + " bytes"; return nil; }
         bytes += n_bytes;
         if (!weight) work_bytes += n_bytes;
         return b;
     }
+    // Managed storage: what the CPU wrote reaches the GPU's copy (didModifyRange), what the GPU wrote reaches the CPU's (synchronizeResource)
+    void cpu_wrote(id<MTLBuffer> b, size_t n_bytes) {
+        if (managed && b) [b didModifyRange:NSMakeRange(0, std::min<size_t>(n_bytes, [b length]))];
+    }
+    void cpu_will_read(id<MTLBuffer> b) {
+        if (!managed || !b) return;
+        (void) finish();
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [c blitCommandEncoder];
+        [bl synchronizeResource:b];
+        [bl endEncoding];
+        [c commit];
+        [c waitUntilCompleted];
+    }
     id<MTLBuffer> buf_from(const void* src, size_t n_bytes, std::string& err) {
         id<MTLBuffer> b = buf(n_bytes, true, err);
-        if (b) std::memcpy([b contents], src, n_bytes);
+        if (b) { std::memcpy([b contents], src, n_bytes); cpu_wrote(b, n_bytes); }
         return b;
     }
     // vectors one after the other in one buffer (MiniCPM-V's q, k, v biases: one bias of the joined product)
@@ -230,6 +249,7 @@ struct VitGpuImpl {
             if (!gg.read_f32(*t, h, err)) return false;
             h += t->nelem();
         }
+        cpu_wrote(dst, n * 4);
         return true;
     }
     bool upload_f32(__strong id<MTLBuffer>& dst, const Gguf& gg, const std::string& name, std::string& err) {
@@ -292,6 +312,7 @@ struct VitGpuImpl {
             w.kind = wide ? K_BF16 : K_F16;
             for (size_t i = 0; i < n; ++i) raw[i] = wide ? host_f32_to_bf16(f[i]) : host_f32_to_f16(f[i]);
         }
+        cpu_wrote(w.b, n * 2);
         return true;
     }
 
@@ -303,6 +324,11 @@ struct VitGpuImpl {
         id<MTLFunction> f = L ? [L newFunctionWithName:[NSString stringWithUTF8String:fn.c_str()]] : nil;
         NSError* e = nil;
         id<MTLComputePipelineState> p = f ? [dev newComputePipelineStateWithFunction:f error:&e] : nil;
+        // a GPU without simdgroup matrices (an Intel Mac's Radeon) cannot make vk_gemm's pipelines: the same product without them (vk_gemm_nm)
+        if (!p && fn.rfind("vk_gemm_", 0) == 0 && fn.find("_nm") == std::string::npos) {
+            id<MTLFunction> g = [lib newFunctionWithName:[NSString stringWithUTF8String:(fn + "_nm").c_str()]];
+            if (g) p = [dev newComputePipelineStateWithFunction:g error:&e];
+        }
         pipes[fn] = p;
         return p;
     }
@@ -327,6 +353,20 @@ struct VitGpuImpl {
         for (const BO& b : bufs) [e setBuffer:b.b offset:b.off atIndex:i++];
         [e setBytes:args length:args_bytes atIndex:15];
         [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        // STRATA_VIT_PROF=1 (diagnostic): every dispatch waited for, its time summed by kernel and printed at exit
+        static const bool prof = std::getenv("STRATA_VIT_PROF") != nullptr;
+        if (prof) {
+            static std::map<std::string, std::pair<double, int>> tot;
+            static bool reg = (std::atexit([] {
+                for (auto& [k, v] : tot) std::fprintf(stderr, "vit-prof: %-24s %8.1f ms  %6d runs\n", k.c_str(), v.first, v.second);
+            }), true);
+            (void) reg;
+            const auto t0 = std::chrono::steady_clock::now();
+            (void) finish();
+            auto& r = tot[fn + "/" + std::to_string(grid.width) + "x" + std::to_string(grid.height)];
+            r.first += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            r.second += 1;
+        }
         // STRATA_VIT_MEM=1: the footprint after the first run of each kernel (the GPU waited for), to see which one takes memory on first use
         static const bool mem = std::getenv("STRATA_VIT_MEM") != nullptr;
         if (mem && seen.insert(fn).second) {
@@ -453,7 +493,11 @@ struct VitGpuImpl {
             const int qb = HD <= 64 ? 64 : 16;
             go(fn, {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &fa, sizeof fa, MTLSizeMake((n + qb - 1) / qb, H, 1), th);
         } else {
-            go("vk_flash_attn", {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &fa, sizeof fa, MTLSizeMake((n + 7) / 8, H, 1), 256);
+            if (fa_tile)
+                go("vk_flash_attn_tile_" + std::to_string(HD), {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &fa, sizeof fa,
+                   MTLSizeMake((n + 63) / 64, H, 1), 256);
+            else
+                go("vk_flash_attn", {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &fa, sizeof fa, MTLSizeMake((n + 256 / sw - 1) / (256 / sw), H, 1), 256);
         }
     }
 
@@ -532,6 +576,7 @@ struct VitGpuImpl {
         const int K0 = 3 * P * P;
         {
             std::memcpy([d_y contents], img.chw.data(), img.chw.size() * 4);
+            cpu_wrote(d_y, img.chw.size() * 4);
             const PatchArgs pa{img.w, img.h, P, pw, 0, 0, 2.0f, -1.0f};
             go("vk_patches", {BO(d_y), BO(d_ctx)}, &pa, sizeof pa, MTLSizeMake(N, 1, 1), 256);
         }
@@ -612,6 +657,7 @@ struct VitGpuImpl {
             std::fprintf(stderr, "vit-prof gemma4 N=%d: patches %.2f, norm+qkv %.2f, attention %.2f, o-proj+ffn %.2f, pool+projection %.2f ms\n", N, pt[0], pt[1],
                          pt[2], pt[3], pt[4]);
         rows.resize((size_t) M * g.out_dim);
+        cpu_will_read(d_ctx);
         std::memcpy(rows.data(), [d_ctx contents], rows.size() * 4);
         malloc_zone_pressure_relief(nullptr, 0);
         nx = M;
@@ -668,6 +714,7 @@ struct VitGpuImpl {
         const int K0 = 3 * P * P;
         {
             std::memcpy([d_y contents], img.chw.data(), img.chw.size() * 4);
+            cpu_wrote(d_y, img.chw.size() * 4);
             const PatchArgs pa{img.w, img.h, P, pw, 0, 0, 1.0f, 0.0f};
             go("vk_patches", {BO(d_y), BO(d_ctx)}, &pa, sizeof pa, MTLSizeMake(N, 1, 1), 256);
         }
@@ -753,7 +800,7 @@ struct VitGpuImpl {
         project(wm, N);
         {
             const WindowArgs wa{pw, H, HD};
-            go("vk_window_attn", {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &wa, sizeof wa, MTLSizeMake(N2, 1, 1), 32 * H);
+            go("vk_window_attn", {BO(d_q16), BO(d_k16), BO(d_v16), BO(d_ctx)}, &wa, sizeof wa, MTLSizeMake(N2, 1, 1), (NSUInteger) sw * H);
         }
         out_proj(wm, N, false);
         merge4(BO(d_x), pw, N2, ds_ln_w, ds_ln_b, ds_up, ds_up_b, ds_down, ds_down_b, false);
@@ -770,6 +817,7 @@ struct VitGpuImpl {
         if (!fail.empty()) { err = fail; fail.clear(); return false; }
         if (!ok) { err = ferr; return false; }
         rows.resize((size_t) M * g.out_dim);
+        cpu_will_read(d_ctx);
         std::memcpy(rows.data(), [d_ctx contents], rows.size() * 4);
         malloc_zone_pressure_relief(nullptr, 0);
         nx = hw / 2;
@@ -848,6 +896,7 @@ struct VitGpuImpl {
         const int K0 = 3 * P * P;
         {
             std::memcpy([d_y contents], img.chw.data(), img.chw.size() * 4);
+            cpu_wrote(d_y, img.chw.size() * 4);
             const PatchArgs pa{img.w, img.h, P, pw, 0, 0, 1.0f, 0.0f};
             go("vk_patches", {BO(d_y), BO(d_ctx)}, &pa, sizeof pa, MTLSizeMake(N, 1, 1), 256);
         }
@@ -973,6 +1022,7 @@ struct VitGpuImpl {
         if (!ok) { err = ferr; return false; }
         stage(4);
         rows.resize((size_t) M * g.out_dim);
+        cpu_will_read(d_x);
         std::memcpy(rows.data(), [d_x contents], rows.size() * 4);
         malloc_zone_pressure_relief(nullptr, 0);
         stage(5);
@@ -1119,13 +1169,31 @@ struct VitGpuImpl {
     }
 };
 
+// The GPU the tower runs on.  A Mac with more than one (an Intel Mac: the iGPU beside a discrete Radeon) gets the discrete one with the most
+// memory, not the system default; STRATA_VIT_METAL_DEVICE=<part of its name> (e.g. "Vega" or "UHD") picks one by name.
+static id<MTLDevice> vit_pick_device() {
+    NSArray<id<MTLDevice>>* devs = MTLCopyAllDevices();
+    const char* want = std::getenv("STRATA_VIT_METAL_DEVICE");
+    if (want && *want) {
+        for (id<MTLDevice> d in devs)
+            if ([[d name] rangeOfString:[NSString stringWithUTF8String:want] options:NSCaseInsensitiveSearch].location != NSNotFound) return d;
+        std::fprintf(stderr, "strata-vision: no Metal GPU named like '%s'; choosing one\n", want);
+    }
+    id<MTLDevice> best = nil;
+    for (id<MTLDevice> d in devs) {
+        if ([d isLowPower] || [d hasUnifiedMemory]) continue;
+        if (!best || [d recommendedMaxWorkingSetSize] > [best recommendedMaxWorkingSetSize]) best = d;
+    }
+    return best ? best : MTLCreateSystemDefaultDevice();
+}
+
 VitGpu::VitGpu() : impl_(new VitGpuImpl()) {}
 VitGpu::~VitGpu() = default;
 size_t VitGpu::device_bytes() const { return impl_->bytes; }
 
 bool VitGpu::available(std::string& why) {
     @autoreleasepool {
-        id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+        id<MTLDevice> d = vit_pick_device();
         if (!d) { why = "no Metal GPU"; return false; }
         return true;
     }
@@ -1146,8 +1214,10 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         }
         m.g = g;
         footprint_note("start of the load");
-        m.dev = MTLCreateSystemDefaultDevice();
+        m.dev = vit_pick_device();
         if (!m.dev) { err = "no Metal GPU"; return false; }
+        m.managed = ![m.dev hasUnifiedMemory];
+        std::fprintf(stderr, "strata-vision: Metal GPU %s%s\n", [[m.dev name] UTF8String], m.managed ? " (its own memory: the weights go to VRAM)" : "");
         m.queue = [m.dev newCommandQueue];
         footprint_note("device and queue");
         // the kernels: safe maths (no fast-math), compiled from the embedded source
@@ -1163,6 +1233,18 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             NSError* e = nil;
             m.lib = [m.dev newLibraryWithSource:[NSString stringWithUTF8String:kVitMetalSrc] options:o error:&e];
             if (!m.lib) { err = std::string("the Metal kernels do not compile: ") + (e ? [[e localizedDescription] UTF8String] : "unknown"); return false; }
+            // the kernels assume a SIMD group of VIT_SW lanes (32 by default): a GPU with another width (an Intel Mac's Radeon: 64) gets them again with its own
+            id<MTLFunction> probe = [m.lib newFunctionWithName:@"vk_cast"];
+            id<MTLComputePipelineState> pp = probe ? [m.dev newComputePipelineStateWithFunction:probe error:&e] : nil;
+            const int sw = pp ? (int) [pp threadExecutionWidth] : 32;
+            if (sw != 32 && sw > 0 && 256 % sw == 0 && 128 % sw == 0) {
+                o.preprocessorMacros = @{@"VIT_SW": @(sw)};
+                m.lib = [m.dev newLibraryWithSource:[NSString stringWithUTF8String:kVitMetalSrc] options:o error:&e];
+                if (!m.lib) { err = std::string("the Metal kernels do not compile for a SIMD width of ") + std::to_string(sw) + ": " +
+                                    (e ? [[e localizedDescription] UTF8String] : "unknown"); return false; }
+                m.sw = sw;
+                std::fprintf(stderr, "strata-vision: SIMD groups of %d lanes on this GPU\n", sw);
+            }
         }
         footprint_note("plain kernels compiled");
         if (std::getenv("STRATA_VIT_MEM")) {     // diagnostic: does any first dispatch cost the ~250 MB, or only the product kernels' (D5)?
@@ -1206,11 +1288,21 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         if (std::getenv("STRATA_VIT_NO_MPP_S")) { m.mpp_s = false; w_s = "STRATA_VIT_NO_MPP_S"; }
         if (std::getenv("STRATA_VIT_NO_MPP_PV")) { m.mpp_pv = false; w_pv = "STRATA_VIT_NO_MPP_PV"; }
         if (std::getenv("STRATA_VIT_NO_MPP_FA")) { m.mpp_fa = false; w_fa = "STRATA_VIT_NO_MPP_FA"; }
-        m.use_fa = (std::getenv("STRATA_VIT_NO_FA") == nullptr) && !m.gemma_qk32 && (m.mpp_fa || m.pipe("vk_flash_attn") != nil);
+        // a GPU with 64-lane SIMD groups (an Intel Mac's Radeon) pays a 64-lane reduction a key in vk_flash_attn: its attention through the products
+        // (S, softmax, P V) was 3x the whole picture's speed on a Vega 64 (0.64 s against 2.0 s for 300 tokens); STRATA_VIT_FA=1 keeps the kernel there
+        // ... and vk_flash_attn_tile there (head width 64, 72 or 80): 16 lanes a query row, one reduction a block of 64 keys
+        // (STRATA_VIT_NO_FA_TILE=1: not)
+        {
+            const int hd = m.g.head_dim;
+            m.fa_tile = m.sw != 32 && !m.mpp_fa && (hd == 64 || hd == 72 || hd == 80) && !std::getenv("STRATA_VIT_NO_FA_TILE") &&
+                        m.pipe("vk_flash_attn_tile_" + std::to_string(hd)) != nil;
+        }
+        m.use_fa = (std::getenv("STRATA_VIT_NO_FA") == nullptr) && !m.gemma_qk32 && (m.mpp_fa || m.pipe("vk_flash_attn") != nil) &&
+                   (m.sw == 32 || m.mpp_fa || m.fa_tile || std::getenv("STRATA_VIT_FA") != nullptr);
         auto say = [&](bool on, const std::string& w) { return on ? std::string("tensor op") : "plain" + (w.empty() ? (mpp_why.empty() ? std::string() : " (" + mpp_why + ")") : " (" + w + ")"); };
         std::fprintf(stderr, "strata-vision: Metal tower on %s; products: BF16 weights %s, F16 weights %s, F32 patch %s, FA %s, attention S %s, P*V %s\n",
                      [[m.dev name] UTF8String], say(m.mpp_bf16, w_bf).c_str(), say(m.mpp_f16, w_f16).c_str(), say(m.mpp_f32, w_f32).c_str(),
-                     m.use_fa ? (m.mpp_fa ? "MPP" : "plain") : "off", say(m.mpp_s, w_s).c_str(), say(m.mpp_pv, w_pv).c_str());
+                     m.use_fa ? (m.mpp_fa ? "MPP" : m.fa_tile ? "tiled (64-lane GPU)" : "plain") : "off", say(m.mpp_s, w_s).c_str(), say(m.mpp_pv, w_pv).c_str());
         m.bytes = m.work_bytes = 0;
         footprint_note("kernels compiled, self-test done");
         // the patch embedding: the two temporal taps summed, kept in float32 (a small matrix)
@@ -1304,6 +1396,7 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
         const int K0 = 3 * P * P;
         {
             std::memcpy([m.d_y contents], img.chw.data(), img.chw.size() * 4);
+            m.cpu_wrote(m.d_y, img.chw.size() * 4);
             const PatchArgs pa{img.w, img.h, P, pw, 1, nbx, 1.0f, 0.0f};
             m.go("vk_patches", {BO(m.d_y), BO(m.d_ctx)}, &pa, sizeof pa, MTLSizeMake(N, 1, 1), 256);
         }
@@ -1417,6 +1510,7 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
         if (!ok) { err = ferr; return false; }
         stage(6);
         rows.resize((size_t) M * g.out_dim);
+        m.cpu_will_read(m.d_ctx);
         std::memcpy(rows.data(), [m.d_ctx contents], rows.size() * 4);
         footprint_note("after a picture");
         malloc_zone_pressure_relief(nullptr, 0);     // the picture's decode and preparation buffers, freed by the caller before this one: see load()
