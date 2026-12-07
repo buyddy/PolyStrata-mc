@@ -91,6 +91,19 @@ python -m serve.server --engine strata --config strata-qwen4.json --port 8095
 - **The card's power limit** is set with `tinygpu-fw-server` (intel-mac-cuda's README). The numbers below are at
   300 W.
 
+### From ToshLLM
+
+`tools/macuda_release/strata-llama-server-mc` lets ToshLLM run strata as its external engine. Set ToshLLM's
+"External llama-server path" to it:
+
+- **What it uses from ToshLLM:** only the model, its draft model, its mmproj, the host and the port.
+- **Settings:** it takes them from `tools/macuda_release/profiles.json`, chosen by the model's architecture.
+- **Other models:** any model without a profile goes to llama-server-mc, with ToshLLM's settings.
+
+From a checkout it runs `engine/build-macuda/strata-poly` with `terminal/.venv`. The release zip
+(`tools/macuda_release/package.sh`) installs it as `~/.local/bin/strata-llama-server-mc`. Its README is
+[tools/macuda_release/README.md](../tools/macuda_release/README.md).
+
 ## Measured
 
 All on the machine above: Qwen4-35B-A3B Heretic IQ4_NL (32.2 GB, of which 13.1 GB is a per-layer embedding table
@@ -111,6 +124,11 @@ were 8K, 46K and 110K tokens long. Speeds are in tokens per second.
 - **The AMD card as an expert tier** (`--expert-metal`, Radeon RX Vega 64): 91–121 tokens/s against 103–129 for the
   CPU, with 2,236 experts off the RTX 3090 at 262K. It also stopped once with an error and hung once. Each layer hands
   it a few experts and waits for the result, and that round trip costs more than the CPU's work.
+- **DFlash2 drafter** (175K context, Q8 KV, 512 new tokens, all experts on the card): RadixArk's stock drafter wrote
+  176 / 138 / 210 / 155 tokens/s (code / chat / math / 3K prompt) against MTP's 170 / 153 / 172 / 172; a drafter
+  trained further on Heretic output wrote 206 / 153 / 229 / 166. Prompt reading was about 14% slower with either. The
+  drafter runs on one stream here (the shim records one stream into a CUDA graph), and its step inputs and outputs
+  go through explicit copies (the shim has no host memory the card can read directly).
 - **For comparison**, llama.cpp built with the same shim (intel-mac-cuda's `llama-server-mc`, all experts on the
   card, Q8 KV) wrote 85 / 78 / 60 tokens/s with MTP on the 8K / 46K / 110K prompts. It read prompts at
   2,987 / 2,734 / 2,607.
