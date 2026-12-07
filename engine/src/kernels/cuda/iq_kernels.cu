@@ -2128,7 +2128,7 @@ struct IqGridWords {
 #if defined(__HIPCC__)
 #define STRATA_SHARED_ALIGN16(T, name, ...) __shared__ T name[__VA_ARGS__] __attribute__((aligned(16)))
 #else
-#define STRATA_SHARED_ALIGN16(T, name, ...) __shared__ alignas(16) T name[__VA_ARGS__]
+#define STRATA_SHARED_ALIGN16(T, name, ...) alignas(16) __shared__ T name[__VA_ARGS__]
 #endif
 #define STRATA_SHARED_ALIGN16_U32(name, ...) STRATA_SHARED_ALIGN16(uint32_t, name, __VA_ARGS__)
 template<int TY, int NC, bool STAGE_GRID = kStageIqGrid<TY>, bool EXACT_N = false>

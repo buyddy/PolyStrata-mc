@@ -1071,7 +1071,7 @@ template <bool Q4>
 __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
                                                       const float* __restrict__ xd, int n_in, int ncols) {
 #if STRATA_DF2_TC_SM80
-    __shared__ alignas(16) int8_t s_xq[8][512];   // 4,096 B
+    alignas(16) __shared__ int8_t s_xq[8][512];   // 4,096 B
     __shared__ float s_xd[8][16];                 //   512 B
     __shared__ float s_out[4][16][8];             // 2,048 B (total 6,656 B -> max occupancy)
 
@@ -1180,7 +1180,7 @@ template <bool Q4>
 __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
                                                             const float* __restrict__ xd, int n_in, int ncols) {
 #if STRATA_DF2_TC_SM80
-    __shared__ alignas(16) int8_t s_xq[64][128];  // 8,192 B (64 cols x 4 blocks of 32)
+    alignas(16) __shared__ int8_t s_xq[64][128];  // 8,192 B (64 cols x 4 blocks of 32)
     __shared__ float s_xd[64][4];                 // 1,024 B
     __shared__ float s_out[4][16][8];             // 2,048 B (total 11.2 KB)
 

@@ -93,6 +93,14 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
+#if defined(STRATA_ENABLE_MACUDA)
+    // A whole-pass recording routes on the card (moe_card()), so the host reads neither the router's scores nor the
+    // experts' input, as Inkling 2's.  Under macuda every device-to-host copy waits for the card to go idle: these two
+    // a layer were 40 host round trips a token (RTX 3090, Qwen4-35B-A3B IQ4_NL, all experts in VRAM).
+    // The MTP draft step routes on the card too when every expert is in VRAM (draft_step(), draft_on_card_).
+    bool router_rows_to_host(int) const override { return !whole_rec_ && !draft_on_card_; }
+    bool draft_on_card_ = false;
+#endif
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         (void) n;

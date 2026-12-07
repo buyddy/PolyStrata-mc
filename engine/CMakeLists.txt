@@ -18,6 +18,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_ggml.cmake)          # which gg
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/cpu.cmake)         # strata_kernels_cpu, the native (ggml-cpu) expert rows, the CPU tests
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/quant.cmake)       # strata_quant: the Strata quant layer (no ggml) and its oracle tests
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/cuda.cmake)        # NVIDIA: toolchain, Strata's prompt kernels (strata_pf_own)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/macuda.cmake)      # Intel Mac: macuda sm_86 CUDA shim + Docker nvcc
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/hip.cmake)         # AMD: gfx906 compat, Strata's prompt kernels on HIP
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_gpu_engine.cmake)    # the GPU engine both of them build
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_poly.cmake)          # PolyStrata: strata-poly and its tests
@@ -102,6 +103,10 @@ option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
 # separate from STRATA_ENABLE_HIP (the wave32 RDNA backend): with it on, STRATA_ENABLE_CUDA is on and
 # STRATA_ENABLE_HIP stays off, so every "CUDA" branch of the tree is the one taken.
 option(STRATA_HIP_GFX906 "Build the CUDA targets for AMD gfx906 through HIP (wave64 compat layer)" OFF)
+option(STRATA_ENABLE_MACUDA "Build CUDA targets on Intel Mac via macuda (sm_86)" OFF)
+if(STRATA_ENABLE_MACUDA)
+  set(STRATA_ENABLE_CUDA ON CACHE BOOL "" FORCE)
+endif()
 if(STRATA_HIP_GFX906)
   if(STRATA_ENABLE_HIP)
     message(FATAL_ERROR "STRATA_HIP_GFX906 and STRATA_ENABLE_HIP are separate backends; enable only one")
@@ -239,6 +244,8 @@ endif()
 
 if(STRATA_HIP_GFX906)
   strata_hip_gfx906_toolchain()
+elseif(STRATA_ENABLE_MACUDA)
+  strata_macuda_toolchain()
 elseif(STRATA_ENABLE_CUDA)
   strata_cuda_toolchain()
 elseif(STRATA_ENABLE_HIP)
@@ -942,4 +949,8 @@ if(STRATA_BUILD_TESTS)
   message(STATUS "strata tests: ON - ${_strata_test_kinds}")
 else()
   message(STATUS "strata tests: OFF (STRATA_BUILD_TESTS=OFF)")
+endif()
+
+if(STRATA_ENABLE_MACUDA)
+  strata_macuda_finalize()
 endif()

@@ -327,7 +327,7 @@ void Qwen4::load_geometry() {
                          loop_cd_per_stream_ ? "per_stream" : "global");
         }
     }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_ENABLE_MACUDA)
     // In a prompt's read of several calls, a call's row tables go to the card by a kernel, not behind the experts'
     // copies, as Inkling 2's (kernel_tables_): the same tables reach the same buffers.  STRATA_QWEN4_KERNEL_TABLES=0
     // turns it off.
@@ -3017,19 +3017,34 @@ void Qwen4::draft_step(int32_t token, int i) {
     draft_input_q4(&token, pos_ + i, i == 0 ? hn_ : own, 1, /*synced_metal=*/true);
     block_attend(pos_ + i, 1);
     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, 1);
+#if defined(STRATA_ENABLE_MACUDA)
+    // Decided before the router: routed on the card, the draft layer's router leaves its scores and the experts' input
+    // there (router_rows_to_host()); macuda's device-to-host copies each wait for the card to go idle.
+    const bool draft_card = all_cached() && card_moe(1) && L.card != 0 &&
+                            kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                            kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                            kernels::native_mmvq_ids_supported((int) L.d_type);
+    draft_on_card_ = draft_card;
     moe_router(L, 1);
-#if defined(STRATA_GPU_METAL)
+    draft_on_card_ = false;
+#elif defined(STRATA_GPU_METAL)
+    moe_router(L, 1);
     const bool draft_card = all_cached() && card_moe(1) && L.card != 0 &&
                             kernels::native_mmvq_ids_supported((int) L.gu_type) &&
                             kernels::native_mmvq_ids_supported((int) L.u_type) &&
                             kernels::native_mmvq_ids_supported((int) L.d_type);
 #else
+    moe_router(L, 1);
     const bool draft_card = false;
 #endif
     if (!draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
     moe_shared(L, n_layer_, 1);
     tok_ = nullptr;
     if (!(draft_card && moe_card(L, n_layer_, 1))) {
+#if defined(STRATA_ENABLE_MACUDA)
+        // the router left its rows on the card for moe_card(), which declined: the host's route() reads them now
+        if (draft_card) copy2(rl_, h_rl_, n_expert_, xn_, h_x_, n_embd_, st_);
+#endif
         if (draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
         if (moe(L, n_layer_, 1)) moe_add(1);
     }

@@ -13,12 +13,16 @@
 #include <cstdint>
 #include <vector>
 
+#include <memory>
+
 namespace strata::poly {
 
 struct Layer;
+class MetalExpertCard;
 
 class ExpertCard {
 public:
+    static constexpr int kMetalDevice = -2;
     /// A routed expert of one token: its slot on this card (gate | up | down, as Layer::slot), its weight, the token's
     /// row among the call's rows, the expert.
     struct Job {
@@ -43,9 +47,11 @@ public:
     bool put(const Layer& L, int il, int e, size_t slot_bytes);
     /// Layer il's NVFP4 global scales of gate and up, one an expert, as Layer::h_s_gate and h_s_up (empty: none).
     void scales(int il, const std::vector<float>& gate, const std::vector<float>& up);
-    /// Expert e of layer il on this card, or null.
+    /// Expert e of layer il on this card, or null.  A layer past n_layer (the MTP draft layer, layers_[n_layer]) is
+    /// never on this card.
     const uint8_t* slot(int il, int e) const {
-        return slots_.empty() ? nullptr : slots_[(size_t) il * (size_t) n_expert_ + (size_t) e];
+        if (slots_.empty() || il < 0 || il >= n_layer_ || e < 0 || e >= n_expert_) return nullptr;
+        return slots_[(size_t) il * (size_t) n_expert_ + (size_t) e];
     }
     int held() const { return held_; }
     size_t used() const { return used_; }
@@ -61,7 +67,14 @@ public:
     /// Synchronizes stream_ without touching output rows (used during doorbell unwind).
     void sync();
 
+#if defined(STRATA_ENABLE_MACUDA)
+    MetalExpertCard* metal_ptr() { return metal_.get(); }
+#endif
+
 private:
+#if defined(STRATA_ENABLE_MACUDA)
+    std::unique_ptr<MetalExpertCard> metal_;
+#endif
     int device_ = 0, n_layer_ = 0, n_expert_ = 0, n_embd_ = 0, n_ff_ = 0;
     std::vector<uint8_t*> slots_;      ///< per (layer, expert): its slot here, or null
     std::vector<float*> s_gate_, s_up_;   ///< per layer: the NVFP4 scales here, or null

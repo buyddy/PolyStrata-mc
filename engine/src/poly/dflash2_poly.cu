@@ -1576,7 +1576,7 @@ template <bool Q4>
 __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
                                                       const float* __restrict__ xd, int n_in, int ncols) {
 #if POLY_DF2_TC_SM80
-    __shared__ alignas(16) int8_t s_xq[8][512];
+    alignas(16) __shared__ int8_t s_xq[8][512];
     __shared__ float s_xd[8][16];
     __shared__ float s_out[4][16][8];
 
@@ -1676,7 +1676,7 @@ template <bool Q4>
 __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const int8_t* __restrict__ xq,
                                                             const float* __restrict__ xd, int n_in, int ncols) {
 #if POLY_DF2_TC_SM80
-    __shared__ alignas(16) int8_t s_xq[64][128];
+    alignas(16) __shared__ int8_t s_xq[64][128];
     __shared__ float s_xd[64][4];
     __shared__ float s_out[4][16][8];
 
@@ -1793,7 +1793,7 @@ __global__ void __launch_bounds__(128) gemm_batch_tc_kernel(Df2Segs segs, const 
 __global__ void __launch_bounds__(128) gemm_bf16_tc_kernel(Df2Segs segs, const float* __restrict__ x, int n_in,
                                                            int ncols) {
 #if POLY_DF2_TC_SM80
-    __shared__ alignas(16) uint16_t s_x[8][72];
+    alignas(16) __shared__ uint16_t s_x[8][72];
     __shared__ float s_out[4][16][8];
 
     const int tid = threadIdx.x;

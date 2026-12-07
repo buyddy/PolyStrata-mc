@@ -1,5 +1,8 @@
 // src/poly/expert_card.cpp - the second card's routed experts (expert_card.hpp) and Engine::fill_expert_card().
 #include "expert_card.hpp"
+#if defined(STRATA_ENABLE_MACUDA)
+#include "metal_expert_card.hpp"
+#endif
 
 #include "engine.hpp"
 #include "gguf_types.hpp"
@@ -30,6 +33,12 @@ struct OnDevice {
 
 ExpertCard::ExpertCard(int device, int n_layer, int n_expert, int n_embd, int n_ff)
     : device_(device), n_layer_(n_layer), n_expert_(n_expert), n_embd_(n_embd), n_ff_(n_ff) {
+#if defined(STRATA_ENABLE_MACUDA)
+    if (device == kMetalDevice) {
+        metal_ = std::make_unique<MetalExpertCard>(n_layer, n_expert, n_embd, n_ff);
+        return;
+    }
+#endif
     slots_.assign((size_t) n_layer * (size_t) n_expert, nullptr);
     s_gate_.assign((size_t) n_layer, nullptr);
     s_up_.assign((size_t) n_layer, nullptr);
@@ -49,6 +58,9 @@ ExpertCard::ExpertCard(int device, int n_layer, int n_expert, int n_embd, int n_
 }
 
 ExpertCard::~ExpertCard() {
+#if defined(STRATA_ENABLE_MACUDA)
+    if (metal_) return;
+#endif
     int home = 0;
     if (cudaGetDevice(&home) != cudaSuccess) return;
     cudaSetDevice(device_);
@@ -65,6 +77,12 @@ ExpertCard::~ExpertCard() {
 }
 
 size_t ExpertCard::claim(int reserve_mib, size_t most) {
+#if defined(STRATA_ENABLE_MACUDA)
+    if (metal_) {
+        slots_.assign((size_t) n_layer_ * (size_t) n_expert_, nullptr);
+        return metal_->claim(reserve_mib, most);
+    }
+#endif
     OnDevice on(device_);
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "--expert-gpu");
@@ -77,6 +95,15 @@ size_t ExpertCard::claim(int reserve_mib, size_t most) {
 }
 
 bool ExpertCard::put(const Layer& L, int il, int e, size_t slot_bytes) {
+#if defined(STRATA_ENABLE_MACUDA)
+    if (metal_) {
+        if (!metal_->put(L, il, e, slot_bytes)) return false;
+        slots_[(size_t) il * (size_t) n_expert_ + (size_t) e] = const_cast<uint8_t*>(metal_->slot(il, e));
+        used_ = metal_->used();
+        held_ = metal_->held();
+        return true;
+    }
+#endif
     if (used_ + slot_bytes > arena_bytes_) return false;
     OnDevice on(device_);
     uint8_t* s = arena_ + used_;
@@ -91,6 +118,12 @@ bool ExpertCard::put(const Layer& L, int il, int e, size_t slot_bytes) {
 }
 
 void ExpertCard::scales(int il, const std::vector<float>& gate, const std::vector<float>& up) {
+#if defined(STRATA_ENABLE_MACUDA)
+    if (metal_) {
+        metal_->scales(il, gate, up);
+        return;
+    }
+#endif
     OnDevice on(device_);
     const auto copy = [&](const std::vector<float>& v, float*& to) {
         if (v.empty() || to) return;
@@ -105,6 +138,17 @@ void ExpertCard::scales(int il, const std::vector<float>& gate, const std::vecto
 // gate and up, the activation, its quantization, down, then each output times its weight into its token's row.
 void ExpertCard::start(const Layer& L, int il, const float* x, int m, const Job* jobs, int n, float limit, bool gelu,
                        float situ_beta, float situ_lb, float* dst_rows, void* bell, uint32_t seq) {
+#if defined(STRATA_ENABLE_MACUDA)
+    if (metal_) {
+        static_assert(sizeof(MetalExpertCard::Job) == sizeof(ExpertCard::Job));
+        (void) dst_rows;
+        (void) bell;
+        (void) seq;
+        metal_->start(L, il, x, m, reinterpret_cast<const MetalExpertCard::Job*>(jobs), n, limit, gelu, situ_beta,
+                      situ_lb);
+        return;
+    }
+#endif
     if (m < 1 || m > kCpuRows)
         throw std::invalid_argument("--expert-gpu: row count " + std::to_string(m) + " outside 1.." +
                                     std::to_string(kCpuRows));
@@ -177,12 +221,24 @@ void ExpertCard::start(const Layer& L, int il, const float* x, int m, const Job*
 }
 
 void ExpertCard::sync() {
+#if defined(STRATA_ENABLE_MACUDA)
+    if (metal_) {
+        metal_->sync();
+        return;
+    }
+#endif
     OnDevice on(device_);
     if (stream_) cudaStreamSynchronize((cudaStream_t) stream_);
     pending_ = 0;
 }
 
 void ExpertCard::finish_into(float* rows) {
+#if defined(STRATA_ENABLE_MACUDA)
+    if (metal_) {
+        metal_->finish_into(rows);
+        return;
+    }
+#endif
     if (!pending_) return;
     {
         OnDevice on(device_);
@@ -198,7 +254,59 @@ void ExpertCard::finish_into(float* rows) {
 // (resize_cache()) leaves these where they are, so an expert may then be on both cards (the first one's is used) or
 // on neither (the CPU's).  Following the cache would move experts between the cards while it serves.
 void Engine::fill_expert_card() {
-    if (opt_.expert_gpu < 0 || n_moe_ == 0) return;
+    if (n_moe_ == 0) return;
+#if defined(STRATA_ENABLE_MACUDA)
+    const bool explicit_metal = opt_.expert_metal > 0;
+    const bool auto_metal = (opt_.expert_metal < 0) && opt_.expert_gpu < 0 && !split_ && !freeze_experts_asked_ &&
+                            MetalExpertCard::available(1024);
+    const bool use_metal = (opt_.expert_gpu < 0) && !split_ && (explicit_metal || auto_metal);
+    if (use_metal) {
+        if (!MetalExpertCard::available(128))
+            throw std::runtime_error("--expert-metal: no discrete Metal GPU found");
+        struct Cand {
+            int il, e;
+            size_t bytes;
+            double value;
+        };
+        std::vector<Cand> cands;
+        size_t lacked = 0;
+        for (int il = 0; il < (int) layers_.size(); ++il) {
+            Layer& L = layers_[(size_t) il];
+            if (!L.moe || !MetalExpertCard::supports_type((int) L.gu_type) ||
+                !MetalExpertCard::supports_type((int) L.u_type) || !MetalExpertCard::supports_type((int) L.d_type))
+                continue;
+            const size_t bytes = ((L.gu_bytes + 63) & ~size_t(63)) + ((L.u_bytes + 63) & ~size_t(63)) +
+                                 ((L.d_bytes + 63) & ~size_t(63));
+            for (int e = 0; e < n_expert_; ++e) {
+                if (L.slot[(size_t) e]) continue;
+                const size_t i = (size_t) il * n_expert_ + e;
+                const double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
+                cands.push_back({il, e, bytes, used / (double) bytes});
+                lacked += bytes;
+            }
+        }
+        if (cands.empty()) return;
+        std::stable_sort(cands.begin(), cands.end(),
+                         [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
+        ecard_ = std::make_unique<ExpertCard>(ExpertCard::kMetalDevice, n_layer_, n_expert_, n_embd_, n_ff_exp_);
+        const int reserve = opt_.expert_metal_reserve_mib >= 0 ? opt_.expert_metal_reserve_mib : 512;
+        MetalExpertCard* mcard = ecard_->metal_ptr();
+        ecard_->claim(reserve, lacked);
+        for (const Cand& c : cands) ecard_->put(layers_[(size_t) c.il], c.il, c.e, c.bytes);
+        ecard_->sync();
+        for (int il = 0; il < (int) layers_.size(); ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (L.moe && (!L.h_s_gate.empty() || !L.h_s_up.empty())) ecard_->scales(il, L.h_s_gate, L.h_s_up);
+        }
+        std::fprintf(stderr,
+                     "strata-poly: --expert-metal (%s): %d of the %zu routed experts the 3090 does not hold are on it "
+                     "(%zu MiB across %zu Metal slab(s), %d MiB left free)\n",
+                     mcard->device_name().c_str(), ecard_->held(), cands.size(), ecard_->used() >> 20,
+                     mcard->slab_count(), reserve);
+        return;
+    }
+#endif
+    if (opt_.expert_gpu < 0) return;
     int here = 0, cards = 0;
     ck(cudaGetDevice(&here), "--expert-gpu");
     ck(cudaGetDeviceCount(&cards), "--expert-gpu");

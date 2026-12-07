@@ -25,6 +25,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#if defined(STRATA_ENABLE_MACUDA)
+#include <pthread.h>
+#endif
 #include <stdexcept>
 #include <string>
 
@@ -3985,10 +3988,49 @@ void gather_pieces(const GatherPiece* pieces, int n, void* stream) {
 }
 
 void copy2(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, void* stream) {
+#if defined(STRATA_ENABLE_MACUDA)
+    // macuda does not map host allocations into the GPU VA space, so copy2_kernel cannot dereference host pointers.
+    // Split any pair involving a host pointer into explicit cudaMemcpyAsync calls and keep copy2_kernel for D2D pairs.
+    auto is_dev = [](const void* p) -> bool {
+        if (!p) return true;
+        cudaPointerAttributes a{};
+        if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return a.type == cudaMemoryTypeDevice;
+    };
+    const bool dev0 = n0 > 0 && is_dev(x0) && is_dev(y0);
+    const bool dev1 = n1 > 0 && is_dev(x1) && is_dev(y1);
+    auto hcopy = [&](const void* src, void* dst, int n) {
+        if (n <= 0) return;
+        const bool sx = is_dev(src), dy = is_dev(dst);
+        const cudaMemcpyKind kind = sx ? (dy ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost)
+                                       : (dy ? cudaMemcpyHostToDevice : cudaMemcpyHostToHost);
+        if (const cudaError_t e = cudaMemcpyAsync(dst, src, (size_t) n * sizeof(uint32_t), kind, cs(stream));
+            e != cudaSuccess)
+            throw std::runtime_error(std::string("copy2: ") + cudaGetErrorString(e));
+    };
+    if (n0 > 0 && !dev0) hcopy(x0, y0, n0);
+    if (n1 > 0 && !dev1) hcopy(x1, y1, n1);
+    if ((n0 > 0 && dev0) || (n1 > 0 && dev1)) {
+        const void* kx0 = dev0 ? x0 : nullptr;
+        void* ky0 = dev0 ? y0 : nullptr;
+        const int kn0 = dev0 ? n0 : 0;
+        const void* kx1 = dev1 ? x1 : nullptr;
+        void* ky1 = dev1 ? y1 : nullptr;
+        const int kn1 = dev1 ? n1 : 0;
+        copy2_kernel<<<grid(kn0 + kn1, 256), 256, 0, cs(stream)>>>((const uint32_t*) kx0, (uint32_t*) ky0, kn0,
+                                                                   (const uint32_t*) kx1, (uint32_t*) ky1, kn1);
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+            throw std::runtime_error(std::string("copy2: ") + cudaGetErrorString(e));
+    }
+#else
     copy2_kernel<<<grid(n0 + n1, 256), 256, 0, cs(stream)>>>((const uint32_t*) x0, (uint32_t*) y0, n0,
                                                              (const uint32_t*) x1, (uint32_t*) y1, n1);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("copy2: ") + cudaGetErrorString(e));
+#endif
 }
 
 __global__ void far_plan_kernel(const void* const* __restrict__ slots, const void* const* __restrict__ far,
@@ -5445,12 +5487,66 @@ void softcap(float* x, size_t n, float cap, void* stream) {
     softcap_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(x, n, cap);
 }
 
+#if defined(STRATA_ENABLE_MACUDA)
+static bool macuda_ptr_is_device(const void* p) {
+    if (!p) return true;
+    cudaPointerAttributes a{};
+    if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return a.type == cudaMemoryTypeDevice;
+}
+
+static void likeliest_macuda(const float* logits, int n, int rows, Likeliest* out, void* stream) {
+    if (rows <= 0) return;
+    if (macuda_ptr_is_device(out)) {
+        likeliest_kernel<<<rows, 1024, 0, cs(stream)>>>(logits, n, out);
+        return;
+    }
+    // macuda cannot write from kernels into host allocations: stage via a tiny device buffer and copy back async.
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    static Likeliest* d_buf[8] = {};
+    static int d_cap[8] = {};
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 8) dev = 0;
+    pthread_mutex_lock(&m);
+    if (rows > d_cap[dev]) {
+        const int want = std::max(rows, 64);
+        Likeliest* nb = nullptr;
+        if (cudaMalloc(&nb, (size_t) want * sizeof(Likeliest)) != cudaSuccess) {
+            pthread_mutex_unlock(&m);
+            throw std::runtime_error("likeliest: cudaMalloc failed");
+        }
+        if (d_buf[dev]) cudaFree(d_buf[dev]);
+        d_buf[dev] = nb;
+        d_cap[dev] = want;
+    }
+    Likeliest* const tmp = d_buf[dev];
+    pthread_mutex_unlock(&m);
+    likeliest_kernel<<<rows, 1024, 0, cs(stream)>>>(logits, n, tmp);
+    if (const cudaError_t e = cudaMemcpyAsync(out, tmp, (size_t) rows * sizeof(Likeliest), cudaMemcpyDeviceToHost,
+                                              cs(stream));
+        e != cudaSuccess)
+        throw std::runtime_error(std::string("likeliest: ") + cudaGetErrorString(e));
+}
+#endif
+
 void likeliest(const float* logits, int n, Likeliest* out, void* stream) {
+#if defined(STRATA_ENABLE_MACUDA)
+    likeliest_macuda(logits, n, 1, out, stream);
+#else
     likeliest_kernel<<<1, 1024, 0, cs(stream)>>>(logits, n, out);
+#endif
 }
 
 void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream) {
+#if defined(STRATA_ENABLE_MACUDA)
+    likeliest_macuda(logits, n, rows, out, stream);
+#else
     likeliest_kernel<<<rows, 1024, 0, cs(stream)>>>(logits, n, out);
+#endif
 }
 
 void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream) {

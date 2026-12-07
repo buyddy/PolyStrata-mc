@@ -3041,8 +3041,10 @@ int q8_inplace_min_out() {
 // was +2-4% standalone but -3% in the engine, and rows < 2048 lose: neither is packed.
 #if defined(__HIPCC__)
 #define STRATA_Q8P_LOAD(p) __builtin_nontemporal_load(p)
-#else
+#elif defined(__CUDA_ARCH__)
 #define STRATA_Q8P_LOAD(p) __ldcs(p)
+#else
+#define STRATA_Q8P_LOAD(p) (*(p))
 #endif
 constexpr int Q8P_PERSIST_GRID = 640;
 constexpr int Q8P_PERSIST_MAX_IN = 4096;

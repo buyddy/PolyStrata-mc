@@ -173,6 +173,8 @@ struct Options {
     int expert_gpu = -1;          ///< Inkling 2: a second CUDA device (this process's number) for the routed experts
                                   ///< the first card has no room for (--expert-gpu, expert_card.hpp); -1: none
     int expert_gpu_reserve_mib = -1;   ///< VRAM that card keeps free beside them (--expert-gpu-reserve-mib); -1: 512
+    int expert_metal = -1;             ///< Tier 2 discrete Metal GPU for overflow experts (--expert-metal / --no-expert-metal; -1: auto on Apple macuda)
+    int expert_metal_reserve_mib = -1; ///< VRAM to keep free on discrete Metal GPU (--expert-metal-reserve-mib); -1: 512
     std::string layer_split;      ///< the layers across the CUDA devices this process sees, in their order: "auto"
                                   ///< (by each card's free VRAM) or the first layer of each later card ("20,30");
                                   ///< empty, or one device: the current card alone
@@ -1171,7 +1173,7 @@ protected:
     void* blas_ = nullptr; ///< cuBLAS on st_
     void* ev_ = nullptr;   ///< marks the router's copy to the host: ev_row_'s first, or a window's row's own
     void* ev_row_[8] = {}; ///< one for each token a window can have
-    std::vector<void*> dev_allocs_, host_allocs_;
+    std::vector<void*> dev_allocs_, host_allocs_, host_pageable_allocs_;
     std::vector<void*> graphs_;   ///< every recorded graph, to destroy
     std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and
                                                  ///< every layer's head_key()
@@ -1408,6 +1410,14 @@ protected:
     float *h_r_ = nullptr, *h_rl_ = nullptr, *h_x_ = nullptr, *h_cpu_ = nullptr, *h_logits_ = nullptr;
     // Expert Deferral (--defer-rank >= 0): ping-pong host buffers for deferred inputs (doorbell) and outputs (both paths)
     float *h_x_def_[2] = {}, *h_cpu_def_[2] = {};
+#if defined(STRATA_ENABLE_MACUDA)
+    /// macuda maps no host memory into the card's address space, so a kernel cannot read h_cpu_ / h_cpu_def_: their
+    /// rows come here by a copy first (card_rows_of()), then axpy() adds them
+    float* d_cpu_stage_ = nullptr;
+    size_t d_cpu_stage_floats_ = 0;
+#endif
+    /// rows the host wrote (h_cpu_, h_cpu_def_), where a kernel can read them: the pointer itself, or under macuda a copy
+    const float* card_rows_of(const float* host, size_t floats);
     int defer_slot_ = 0;
     bool eval_wants_logits_ = false;   ///< eval(want_logits) context for gating decode-only deferral on n == 1
 

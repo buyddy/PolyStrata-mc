@@ -47,9 +47,9 @@
 #include <sched.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
+#include <linux/mman.h>
 #endif
 #include <unistd.h>
-#include <linux/mman.h>
 #ifndef MAP_HUGE_2MB
 #define MAP_HUGE_2MB (21 << 26)
 #endif
@@ -463,6 +463,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         note = numa_arena ? "large pages skipped (STRATA_NUMA_ARENA=1); using 4 KB pages"
                           : "large pages skipped (STRATA_NO_LARGEPAGES); using 4 KB pages";
     } else {
+#ifdef MAP_HUGETLB
         void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
         if (p != MAP_FAILED) {
@@ -470,6 +471,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             note = "hugetlb 2 MB pages";
             return p;
         }
+#endif
         // MAP_HUGETLB is all-or-nothing: a pool smaller than the mapping fails exactly like an absent
         // one, and the old message guessed "no hugetlb pool configured" either way. Name the shortfall:
         // how many 2 MiB pages the mapping needs against what vm.nr_hugepages actually holds.
@@ -498,7 +500,9 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     if (raw_end > end) munmap((void*) end, raw_end - end);
     void* p = (void*) aligned;
     if (numa_arena) {
+#ifdef MADV_NOHUGEPAGE
         (void) madvise(p, bytes, MADV_NOHUGEPAGE);
+#endif
         return p;
     }
     // #771: with THP "always" the kernel already backs this mapping with huge pages where it can; the extra
@@ -544,11 +548,13 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                 " GiB of free 2 MiB blocks for a " + std::to_string(bytes >> 30) +
                 " GiB arena, compaction would stall the load (STRATA_ARENA_THP=1 requests them anyway) (#2126)";
         std::fprintf(stderr, "strata: expert arena: %s\n", note.c_str());   // said now: the load that follows can take minutes
+#ifdef MADV_HUGEPAGE
     } else if (std::getenv("STRATA_NO_LARGEPAGES") == nullptr && madvise(p, bytes, MADV_HUGEPAGE) == 0) {
         const std::string four_k = "; using 4 KB pages";
         if (note.size() >= four_k.size() && note.compare(note.size() - four_k.size(), four_k.size(), four_k) == 0)
             note.resize(note.size() - four_k.size());
         note += "; transparent huge pages requested (MADV_HUGEPAGE)";
+#endif
     }
     return p;
 #endif

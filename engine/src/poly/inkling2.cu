@@ -46,7 +46,7 @@ void launched(const char* what) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || (defined(__clang__) && !defined(__CUDA_ARCH__))
 // HIP has __ldcs and __ldcg for halves only.  The DSpark screen's are cache hints (a copy's words read once, the
 // tiles' candidates from earlier launches), so on HIP they are plain loads.
 template <typename T> __device__ __forceinline__ T __ldcs(const T* p) { return *p; }

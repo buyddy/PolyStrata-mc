@@ -27,8 +27,10 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 #include "strata/poly/vmm_rollback.hpp"
-#if defined(STRATA_GPU_METAL)
+#if defined(__APPLE__)
 #include "strata/core/conversation_memory.hpp"
+#endif
+#if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
 #endif
 #include "strata/kernels/native_mmvq.hpp"
@@ -901,7 +903,7 @@ size_t cgroup_room() {
 // leaves if it is less, and then *own is true.
 size_t ram_available(bool* own = nullptr) {
     if (own) *own = false;
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || defined(__APPLE__)
     return strata::core::available_host_bytes().value_or(0);
 #elif defined(_WIN32)
     MEMORYSTATUSEX st{};
@@ -1015,6 +1017,7 @@ Engine::~Engine() {
     for (unsigned long long h : vpool_) cuMemRelease(h);   // the pool goes back to the card with the engine
     vpool_.clear();
     for (void* p : host_allocs_) cudaFreeHost(p);
+    for (void* p : host_pageable_allocs_) std::free(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_slot_free_[0], ev_slot_free_[1], ev_slot_ready_[0],
                     ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_saved_, ev_bell_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -1079,6 +1082,17 @@ void* Engine::hmalloc(size_t bytes, const char* what, [[maybe_unused]] bool live
         std::fprintf(stderr, "strata-poly: %s: %s, trying again\n", why.c_str(), cudaGetErrorString(e));
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
+#if defined(STRATA_ENABLE_MACUDA)
+    // macuda's pinned memory is a pool of a few fw-server DMA allocations: when it runs out, a buffer the card never
+    // maps (not `live`) is plain host memory instead, copied through the copy engine like any pageable buffer
+    if (!live && e != cudaSuccess) {
+        void* aligned = nullptr;
+        if (posix_memalign(&aligned, 4096, std::max<size_t>(bytes, 256)) == 0 && aligned != nullptr) {
+            host_pageable_allocs_.push_back(aligned);
+            return aligned;
+        }
+    }
+#endif
     ck(e, why.c_str());
     host_allocs_.push_back(p);
     return p;
@@ -1087,6 +1101,12 @@ void* Engine::hmalloc(size_t bytes, const char* what, [[maybe_unused]] bool live
 // What hmalloc() gave, given back.  Null is nothing.
 void Engine::hfree(void* p) {
     if (!p) return;
+    auto itp = std::find(host_pageable_allocs_.begin(), host_pageable_allocs_.end(), p);
+    if (itp != host_pageable_allocs_.end()) {
+        host_pageable_allocs_.erase(itp);
+        std::free(p);
+        return;
+    }
     host_allocs_.erase(std::find(host_allocs_.begin(), host_allocs_.end(), p));
     ck(cudaFreeHost(p), "freeing pinned memory");
 }
@@ -4879,6 +4899,11 @@ void Engine::alloc() {
         }
     }
     h_logits_ = (float*) hmalloc((size_t) n_vocab_ * sizeof(float), "pinned memory");
+#if defined(STRATA_ENABLE_MACUDA)
+    d_cpu_stage_floats_ = std::max((size_t) n * (size_t) n_embd_,
+                                   opt_.defer_rank >= 0 ? (size_t) kStageRows * (size_t) n_embd_ : (size_t) 0);
+    d_cpu_stage_ = (float*) dmalloc(d_cpu_stage_floats_ * sizeof(float), "scratch");
+#endif
 
     if (mmq_) {
         const size_t rr = n * n_used_,
@@ -4979,7 +5004,8 @@ void Engine::alloc() {
         // the weights of step()'s rows and a window's, back from the card where a token alone routes there (doorbell)
         if (bells() && (opt_.batch > 0 || opt_.window > 1))
             h_wts_ = (float*) hmalloc(rr * sizeof(float), "pinned memory");
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_ENABLE_MACUDA)
+        // with the draft layer's row (layers_[n_layer_]): its experts are found by its picks on the card too (card_moe())
         d_slots_ = (void**) dmalloc(layers_.size() * (size_t) n_expert_ * sizeof(void*), "scratch");
 #else
         d_slots_ = (void**) dmalloc((size_t) n_layer_ * n_expert_ * sizeof(void*), "scratch");
@@ -5003,17 +5029,29 @@ void Engine::alloc() {
             most = std::max(most, L.gu2() + L.d_bytes);   // (slot_bytes is not known before fill_expert_cache())
         }
         if (bell && most > 0) {
-            h_bell_ = (ExpertBell*) hmalloc(sizeof(ExpertBell), "pinned memory", true);
-            std::memset((void*) h_bell_, 0, sizeof(ExpertBell));
-            d_bell_seq_ = (uint32_t*) dmalloc(4 * sizeof(uint32_t), "scratch");
-            zero_vram(d_bell_seq_, 4 * sizeof(uint32_t));
-            d_zslots_ = (void**) dmalloc(((size_t) n_layer_ * n_expert_ + 1) * sizeof(void*), "scratch");
-            most = (most + 4096 + kTail) / 256 * 256;   // past an expert's bytes, as far as a slot's padding goes
-            zero_slot_ = (uint8_t*) dmalloc(most, "scratch");
-            zero_vram(zero_slot_, most);
-            cudaEvent_t ev = nullptr;
-            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
-            ev_bell_ = ev;
+            ExpertBell* cand_bell = (ExpertBell*) hmalloc(sizeof(ExpertBell), "pinned memory", true);
+            std::memset((void*) cand_bell, 0, sizeof(ExpertBell));
+#if !defined(STRATA_USE_HIP)
+            void* dev_bell = nullptr;
+            if (cudaHostGetDevicePointer(&dev_bell, (void*) cand_bell, 0) != cudaSuccess || dev_bell != (void*) cand_bell) {
+                (void) cudaGetLastError();
+                hfree((void*) cand_bell);
+                cand_bell = nullptr;
+                std::fprintf(stderr, "strata-poly: doorbell disabled (host-mapped device pointer unavailable)\n");
+            }
+#endif
+            if (cand_bell) {
+                h_bell_ = cand_bell;
+                d_bell_seq_ = (uint32_t*) dmalloc(4 * sizeof(uint32_t), "scratch");
+                zero_vram(d_bell_seq_, 4 * sizeof(uint32_t));
+                d_zslots_ = (void**) dmalloc(((size_t) n_layer_ * n_expert_ + 1) * sizeof(void*), "scratch");
+                most = (most + 4096 + kTail) / 256 * 256;   // past an expert's bytes, as far as a slot's padding goes
+                zero_slot_ = (uint8_t*) dmalloc(most, "scratch");
+                zero_vram(zero_slot_, most);
+                cudaEvent_t ev = nullptr;
+                ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+                ev_bell_ = ev;
+            }
         }
 #endif
         tab_ = (int32_t*) dmalloc(tab, "scratch");
@@ -5931,7 +5969,14 @@ void Engine::moe_router(const Layer& L, int n) {
             router_scores(L, n);
             lin(layers_[(size_t) j].gate_inp, xn_, d, n, xq_);
         }
+#if defined(STRATA_ENABLE_MACUDA)
+        // copy3_kernel writes the host's pinned rows from the card, which macuda does not map: an mmu fault.  copy2()
+        // splits host pairs into copies.
+        copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
+        copy2(d, h_ahead_ + part * 16 * ne, n * n_expert_, nullptr, nullptr, 0, st_);
+#else
         copy3(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, d, h_ahead_ + part * 16 * ne, n * n_expert_, st_);
+#endif
         return;
     }
 #endif
@@ -6983,7 +7028,20 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
 }
 
 // The CPU's experts of n tokens into the routed experts' sum.
-void Engine::moe_add(int n) { axpy(h_cpu_, 1.f, fo_, n * n_embd_, true, st_); }
+void Engine::moe_add(int n) { axpy(card_rows_of(h_cpu_, (size_t) n * n_embd_), 1.f, fo_, n * n_embd_, true, st_); }
+
+const float* Engine::card_rows_of(const float* host, size_t floats) {
+#if defined(STRATA_ENABLE_MACUDA)
+    if (floats > d_cpu_stage_floats_)
+        throw std::runtime_error("card_rows_of: " + std::to_string(floats) + " floats, room for " +
+                                 std::to_string(d_cpu_stage_floats_));
+    ck(cudaMemcpyAsync(d_cpu_stage_, host, floats * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "CPU experts' rows");
+    return d_cpu_stage_;
+#else
+    (void) floats;
+    return host;
+#endif
+}
 
 bool Engine::can_defer_step(int il) const {
     if (opt_.defer_rank < 0 || all_cached() || il < lo_ || il >= hi_) return false;
@@ -6995,7 +7053,7 @@ bool Engine::can_defer_step(int il) const {
 void Engine::apply_deferred(int prev_il, int prev_pass, int cur_il, const float* def, int n) {
     (void) prev_il, (void) prev_pass, (void) cur_il;
     if (!def || n <= 0) return;
-    axpy(def, 1.f, fo_, n * n_embd_, true, st_);
+    axpy(card_rows_of(def, (size_t) n * n_embd_), 1.f, fo_, n * n_embd_, true, st_);
 }
 
 #if !defined(STRATA_GPU_METAL)
@@ -7482,7 +7540,7 @@ bool Engine::card_moe(int n) {
         return layers_[(size_t) il].slot[(size_t) e] ? nullptr : (void*) mirror(il, e);
     };
     const bool include_draft =
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_ENABLE_MACUDA)
         draft_ && !mirrored && (size_t) n_layer_ < layers_.size() && layers_[(size_t) n_layer_].moe;
 #else
         false;
@@ -7935,7 +7993,12 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         // The copy ahead of the routing runs beside the layer's work, where the gather's blocks, waiting on the bus,
         // held SMs that work needed (DeepSeek V4 Flash's moe_sum took 9 times as long beside it): the copy engines
         // take that one.
+#if defined(STRATA_ENABLE_MACUDA)
+        // macuda does not map host allocations into the GPU VA space: keep mirror copies on the copy engine.
+        const bool dma = true;
+#else
         const bool dma = stream == up_;
+#endif
         GatherPiece* q = dma ? nullptr : gather_slot();
         int k = 0;
         const auto piece = [&](const void* src, void* dst, size_t n) {
@@ -8517,7 +8580,11 @@ void Engine::build_mirror() {
                     fetch.push_back({m, stage_ + (fetch.size() % kPicks) * ahead_stride_});
         }
         const char* cf = std::getenv("STRATA_POLY_CARD_FAR");
+#if defined(STRATA_ENABLE_MACUDA)
+        const bool fits = false;
+#else
         const bool fits = d_far_ && opt_.batch == 0 && (size_t) card_rows() * ahead_stride_ <= stage_narrow_;
+#endif
         const int groups = (int) fetch.size() / kPicks;
         if (fits && !cf && !prior_.empty() && groups >= 2) {
             // each group of kPicks timed on its own, after one that wakes the bus; the median

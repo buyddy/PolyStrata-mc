@@ -377,7 +377,7 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
     if (tile >= n_tiles) return;
 
     // K-chunked 256-elem (8 block_q8_1) shared memory: only ~5.1 KB (T<=8) or ~10.2 KB (T<=16) -> max occupancy!
-    __shared__ alignas(16) int8_t s_xq[MAX_T * 256];
+    alignas(16) __shared__ int8_t s_xq[MAX_T * 256];
     __shared__ float s_dx[MAX_T * 8];
     __shared__ float s_xsum[MAX_T * (IS_Q6K ? 16 : 8)];
     __shared__ float s_xnorm[MAX_T];

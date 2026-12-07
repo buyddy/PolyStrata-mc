@@ -2172,6 +2172,9 @@ void usage() {
                  "                         for, as many as fit, and computes them for an answer's tokens; the CPU\n"
                  "                         takes the rest (default: none)\n"
                  "  --expert-gpu-reserve-mib N  VRAM that device keeps free beside them (default 512)\n"
+                 "  --expert-metal         macOS macuda: stream overflow routed experts on a discrete Metal GPU\n"
+                 "                         (e.g. Vega 64) before RAM/SSD (default: auto when present; --no-expert-metal disables)\n"
+                 "  --expert-metal-reserve-mib N  VRAM kept free on the Metal GPU (default 512)\n"
                  "  --expert-profile FILE  expert use counts: read to choose the cached experts, written back on\n"
                  "                         exit and by --serve after an answer, every 10 s at most\n"
                  "  --no-gpu-experts       keep every routed expert on the CPU\n"
@@ -2368,6 +2371,12 @@ void on_terminate() {
 int main(int argc, char** argv) {
     std::set_terminate(on_terminate);
     no_power_throttling();
+#if defined(STRATA_ENABLE_MACUDA)
+    if (!std::getenv("TINYNV_SOCKET") && !std::getenv("TINYNV_FW_SOCK") && !std::getenv("TINYNV_FW_SERVER") &&
+        !std::getenv("TINYNV_FW_MODE") && std::filesystem::exists("/tmp/tinygpu-fw.sock.devices")) {
+        setenv("TINYNV_SOCKET", "/tmp/tinygpu-fw.sock", 0);
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // The cached experts' warp kernel and 32 of them a launch (native_mmvq_slots_wide()), the HIP build's default,
     // here too unless STRATA_SLOTS_WARP says otherwise: the same bits, and on lab-pro6000 (RTX PRO 6000) Qwen3.6
@@ -2509,6 +2518,9 @@ int main(int argc, char** argv) {
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());
         else if (a == "--expert-gpu-reserve-mib") o.expert_gpu_reserve_mib = std::atoi(val());
+        else if (a == "--expert-metal") o.expert_metal = 1;
+        else if (a == "--no-expert-metal") o.expert_metal = 0;
+        else if (a == "--expert-metal-reserve-mib") o.expert_metal_reserve_mib = std::atoi(val());
         else if (a == "--batch" || a == "--slots") o.batch = std::atoi(val());
         else if (a == "--batch-mtp") o.batch_mtp = true;
         else if (a == "--check-batch") check = std::atoi(val());

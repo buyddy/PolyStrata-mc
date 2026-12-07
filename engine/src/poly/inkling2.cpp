@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include <utility>
 
 namespace strata::poly {
@@ -214,7 +215,7 @@ void Inkling2::load_geometry() {
     // the cached experts' IQ3_S / IQ3_XXS and IQ1_S / IQ2_* products through the kernels that keep all lanes busy (CUDA;
     // the same bits)
     lane_slots_ = true;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_ENABLE_MACUDA)
     // In a prompt's read of several calls, a call's row tables go to the card by a kernel, not behind the experts'
     // copies (kernel_tables_).  The same tables reach the same buffers, so the results are the same.  Measured on
     // CUDA only; STRATA_INK_KERNEL_TABLES=0 turns it off.
@@ -1176,10 +1177,29 @@ void Inkling2::ds_load() {
         ds_alpha_ = (float*) dmalloc(sizeof(al), "the drafter");
         ck(cudaMemcpy(ds_alpha_, al, sizeof(al), cudaMemcpyHostToDevice), "the drafter");
     }
-    {   // mask_embd.weight: [E] (shared across draft slots) or [E, ds_block_ - 1] (one row per draft slot)
+    {   // mask_embd.weight: [E] (shared across draft slots) or [E, ds_block_ - 1] (one row per draft slot), in F32, or in
+        // BF16 / F16 widened to F32 here (a DSpark GGUF that stores its slot rows as [2304, 7] BF16)
         const TensorInfo* mt = f.find("mask_embd.weight");
-        if (mt && mt->type == kTypeF32 && !mt->shape.empty() && mt->shape[0] == E &&
-            mt->elements() == E * (uint64_t) (ds_block_ - 1)) {
+        const uint64_t rows = (uint64_t) (ds_block_ - 1);
+        const bool half = mt && (mt->type == kTypeBF16 || mt->type == 1u /* F16 */);
+        const bool shaped = mt && !mt->shape.empty() && mt->shape[0] == E && (mt->elements() == E || mt->elements() == E * rows);
+        if (half && shaped) {
+            f.payload(*mt);
+            const uint16_t* src = (const uint16_t*) f.data(*mt);
+            std::vector<float> wide((size_t) mt->elements());
+            for (size_t i = 0; i < wide.size(); ++i) {
+                if (mt->type == kTypeBF16) {
+                    const uint32_t u = (uint32_t) src[i] << 16;
+                    std::memcpy(&wide[i], &u, 4);
+                } else {
+                    wide[i] = strata::quant::fp16_to_fp32(src[i]);
+                }
+            }
+            ds_mask_multi_ = mt->elements() == E * rows && rows > 1;
+            ds_mask_ = (float*) dmalloc(wide.size() * sizeof(float), "the drafter");
+            ck(cudaMemcpy(ds_mask_, wide.data(), wide.size() * sizeof(float), cudaMemcpyHostToDevice), "the drafter");
+        } else if (mt && mt->type == kTypeF32 && !mt->shape.empty() && mt->shape[0] == E &&
+            mt->elements() == E * rows) {
             ds_mask_multi_ = true;
             ds_mask_ = (float*) to_dev(mt);
         } else {
