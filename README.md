@@ -106,6 +106,30 @@ wait until it is done. ToshLLM MC's **Concurrent requests** setting is ignored f
 optional conversation cache (`--conversation-cache-mib`) off, so switching to another conversation reads its prompt
 again from where it differs from the one in memory.
 
+**To try several requests at once**, add `--batch` to the model's profile in
+`~/Library/Application Support/PolyStrata-mc/profiles.json` and restart the server from ToshLLM MC. For Qwen4:
+
+```json
+"qwen4exp": {
+  "max_ctx": 131072,
+  "args": ["--kv", "q8_0", "--no-expert-metal", "--vram-reserve-mib", "256",
+           "--batch", "4", "--conversation-cache-mib", "auto"],
+  ...
+}
+```
+
+- `--batch N` (1 to 16) runs up to N requests together, each in a sequence of its own with its own state and
+  attention rows. Each slot takes VRAM, so fewer experts fit on the card: lower `max_ctx` (or ToshLLM MC's `-c`) to
+  keep them there.
+- The engine runs fewer slots than asked, or none, when they do not fit. The server log then says
+  `[strata] parallel requests: 4 asked, the engine runs ...`.
+- `--conversation-cache-mib auto` (optional) keeps up to 4 set-aside conversations in RAM (40% of the free RAM, at most
+  8 GB), so conversations taking turns are not read again. A number of MiB sets the size instead.
+- How batch slots work together with the drafter (DFlash2, MTP, DSpark) has not been checked on macOS. If a batched
+  start misbehaves, try `"drafter": "none"` to tell the two apart.
+
+Not measured on macOS yet: results from other cards are welcome.
+
 ## Run it without ToshLLM MC
 
 The installed launcher accepts llama-server-style arguments:
@@ -126,7 +150,7 @@ Follow the step-by-step [build and run guide](docs/MAC_INTEL_CUDA.md). It covers
 
 The models tested so far are **Qwen4-35B-A3B** and **Inkling 2 Mini 26B**. The port has been exercised on a Hackintosh with an Intel Core i9-10850K, 64 GB of RAM, an NVIDIA RTX 3090, and an AMD Radeon RX Vega 64, running macOS 15.8.3. The guide reports Qwen4-35B-A3B runs with long contexts, CUDA inference, optional Metal image encoding, and speculative decoding on that system.
 
-The current CUDA shim is built for Ampere (`sm_86`) and one NVIDIA GPU. RTX 40 and RTX 50 series cards, multiple NVIDIA GPUs, and other Intel Mac configurations need additional builds and hardware verification. The upstream Strata engine used for Qwen3.8-Flash-Next is not supported by this shim. The server handles one request at a time; concurrent requests (the engine's batch slots) have not been tried on macOS. See [known limits](docs/MAC_INTEL_CUDA.md#limits) before choosing a model.
+The current CUDA shim is built for Ampere (`sm_86`) and one NVIDIA GPU. RTX 40 and RTX 50 series cards, multiple NVIDIA GPUs, and other Intel Mac configurations need additional builds and hardware verification. The upstream Strata engine used for Qwen3.8-Flash-Next is not supported by this shim. The server handles one request at a time; concurrent requests (the engine's batch slots, see [What ToshLLM MC passes on](#what-toshllm-mc-passes-on)) have not been tried on macOS. See [known limits](docs/MAC_INTEL_CUDA.md#limits) before choosing a model.
 
 ## Credits and license
 
