@@ -81,6 +81,31 @@ This integration requires the [ToshLLM MC `mc-release` branch](https://github.co
 
 For model architectures with a PolyStrata-mc profile, the launcher uses `strata-poly` and the profile's settings. Other models can fall back to llama-server. ToshLLM MC's built-in agent tools and web chat are unavailable for models handled by the PolyStrata launcher. The launcher supports chat, client-provided tool calls, images, and the OpenAI and Anthropic APIs. See [the launcher guide](tools/macuda_release/README.md#use-it-from-toshllm) for details.
 
+### What ToshLLM MC passes on
+
+ToshLLM MC starts the model with a llama-server command line. For a model with a PolyStrata-mc profile, the launcher
+keeps only these parts of it:
+
+| ToshLLM MC sends | PolyStrata-mc uses it as |
+|---|---|
+| `-m` | the model; its GGUF architecture picks the profile |
+| `-md` | the draft model (when ToshLLM MC sends none, the profile's drafter: a DFlash2 folder or MTP / DSpark file beside the model) |
+| `--mmproj` | the vision projector (when ToshLLM MC sends none, one beside the model) |
+| `--host`, `--port` | where the server listens |
+| `-c` (the context setting, or a `-c` in the model's extra arguments, which comes later and wins) | the context; `0` or none: the profile's `max_ctx`. Past what the card holds with every expert in VRAM (about 168K for Qwen4 with the Q8 KV cache), experts move to the CPU and decode slows |
+
+Everything else is ignored, including GPU layers (`-ngl`), threads (`-t`), flash attention (`-fa`), the KV cache types
+(`-ctk` / `-ctv`), the RAM cache (`--cache-ram`), **Concurrent requests** (`--parallel`), the default reply length
+(`-n`), and the API key. PolyStrata-mc's own settings come from
+`~/Library/Application Support/PolyStrata-mc/profiles.json` instead: each profile's `args`, `threads`, `max_ctx`,
+`reasoning_effort` and `drafter`. Since ToshLLM MC's API key is not passed on, keep the server on `127.0.0.1`.
+
+**One request at a time.** The server runs one sequence at a time behind a first-in, first-out queue: other requests
+wait until it is done. ToshLLM MC's **Concurrent requests** setting is ignored for now. The engine has batch slots
+(`--batch`), but the profiles do not use them and they have not been tried on macOS. The profiles also leave strata's
+optional conversation cache (`--conversation-cache-mib`) off, so switching to another conversation reads its prompt
+again from where it differs from the one in memory.
+
 ## Run it without ToshLLM MC
 
 The installed launcher accepts llama-server-style arguments:
@@ -101,7 +126,7 @@ Follow the step-by-step [build and run guide](docs/MAC_INTEL_CUDA.md). It covers
 
 The models tested so far are **Qwen4-35B-A3B** and **Inkling 2 Mini 26B**. The port has been exercised on a Hackintosh with an Intel Core i9-10850K, 64 GB of RAM, an NVIDIA RTX 3090, and an AMD Radeon RX Vega 64, running macOS 15.8.3. The guide reports Qwen4-35B-A3B runs with long contexts, CUDA inference, optional Metal image encoding, and speculative decoding on that system.
 
-The current CUDA shim is built for Ampere (`sm_86`) and one NVIDIA GPU. RTX 40 and RTX 50 series cards, multiple NVIDIA GPUs, and other Intel Mac configurations need additional builds and hardware verification. The upstream Strata engine used for Qwen3.8-Flash-Next is not supported by this shim. See [known limits](docs/MAC_INTEL_CUDA.md#limits) before choosing a model.
+The current CUDA shim is built for Ampere (`sm_86`) and one NVIDIA GPU. RTX 40 and RTX 50 series cards, multiple NVIDIA GPUs, and other Intel Mac configurations need additional builds and hardware verification. The upstream Strata engine used for Qwen3.8-Flash-Next is not supported by this shim. The server handles one request at a time; concurrent requests (the engine's batch slots) have not been tried on macOS. See [known limits](docs/MAC_INTEL_CUDA.md#limits) before choosing a model.
 
 ## Credits and license
 
