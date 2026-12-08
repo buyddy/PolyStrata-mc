@@ -3,7 +3,7 @@
 
 **PolyStrata-mc is a fully functioning macOS port of PolyStrata for Intel Macs and Hackintosh systems.** It runs PolyStrata's `strata-poly` inference engine on NVIDIA RTX GPUs through [intel-mac-cuda](https://github.com/buyddy/intel-mac-cuda), and can use an AMD GPU with Metal for image encoding and other supported work.
 
-The port brings the CUDA engine to Intel macOS, where NVIDIA no longer provides a native driver. It includes the macOS engine changes, CUDA compatibility layer, build tools, release packaging, and a launcher for ToshLLM. This is a complete, usable port for the supported hardware described below.
+The port brings the CUDA engine to Intel macOS, where NVIDIA no longer provides a native driver. It includes the macOS engine changes, CUDA compatibility layer, build tools, release packaging, and a launcher for ToshLLM MC. This is a complete, usable port for the supported hardware described below.
 
 > **Platform:** Intel Mac or Hackintosh, macOS 15 or newer, with an NVIDIA RTX 30 series GPU (Ampere, `sm_86`). Apple Silicon is not supported by this port. The current CUDA build has been verified on an RTX 3090.
 
@@ -14,7 +14,7 @@ For setup, build instructions, benchmark details, and the implementation notes, 
 - Runs PolyStrata's `strata-poly` engine with CUDA on a supported NVIDIA RTX card.
 - Uses an AMD GPU through Metal for image encoding when one is available.
 - Supports PolyStrata's model features on the ported engine, including long contexts, vision, and speculative decoding where supported by the model and configuration.
-- Provides a `strata-llama-server-mc` launcher for using the engine from ToshLLM.
+- Provides a `strata-llama-server-mc` launcher for using the engine from ToshLLM MC.
 - Keeps the upstream PolyStrata server and API, so compatible clients can connect through the OpenAI and Anthropic APIs.
 
 PolyStrata-mc is a standalone port maintained on its own `main` branch. Its upstream project is [PolyStrata](https://github.com/simplexai-labs/PolyStrata); this repository carries the Intel Mac CUDA changes.
@@ -33,13 +33,13 @@ Both engines used Qwen4-35B-A3B Heretic IQ4_NL, the MTP drafter, Q8 KV cache, an
 
 PolyStrata-mc reached **204.0 tok/s** generating text with Qwen4-35B-A3B at a **175,000-token context**, with all routed experts in VRAM, and drafting enabled. The test prompt was "write me a quick sort in python".
 
-![ToshLLM showing PolyStrata generating at 204.0 tok/s on Qwen4-35B-A3B](assets/polystrata-mc-qwen4-204-0-toks-175k.png)
+![ToshLLM MC showing PolyStrata generating at 204.0 tok/s on Qwen4-35B-A3B](assets/polystrata-mc-qwen4-204-0-toks-175k.png)
 
 ## Inkling 2 Mini at 256K context
 
-PolyStrata-mc ran **Inkling 2 Mini 26B (Q4_K_M)** at **105.2 tok/s** in ToshLLM with a **256K-token context** (test prompt was "write me a quick sort in python"). DSpark Q8_0 drafter is enabled. The full model fits in the RTX 3090's **24 GB of VRAM** at that context length. ToshLLM reported **23.5 GB** in use on the RTX 3090.
+PolyStrata-mc ran **Inkling 2 Mini 26B (Q4_K_M)** at **105.2 tok/s** in ToshLLM MC with a **256K-token context** (test prompt was "write me a quick sort in python"). DSpark Q8_0 drafter is enabled. The full model fits in the RTX 3090's **24 GB of VRAM** at that context length. ToshLLM MC reported **23.5 GB** in use on the RTX 3090.
 
-![ToshLLM showing Inkling 2 Mini 26B generating at 105.2 tok/s with a 256K context in PolyStrata](assets/polystrata-mc-inkling-2-mini-256k.png)
+![ToshLLM MC showing Inkling 2 Mini 26B generating at 105.2 tok/s with a 256K context in PolyStrata](assets/polystrata-mc-inkling-2-mini-256k.png)
 
 ## Requirements
 
@@ -68,18 +68,20 @@ To change the engine settings, edit `profiles.json` in the install folder:
 - Per-user install: `~/.local/polystrata-mc/profiles.json`
 - System-wide install: `/usr/local/polystrata-mc/profiles.json`
 
-The source template is [`tools/macuda_release/profiles.json`](tools/macuda_release/profiles.json). Changes take effect the next time the server starts. See the release's [installation and usage guide](tools/macuda_release/README.md) for how model profiles are selected and configured, ToshLLM setup, uninstall instructions, and standalone use.
+The source template is [`tools/macuda_release/profiles.json`](tools/macuda_release/profiles.json). Changes take effect the next time the server starts. See the release's [installation and usage guide](tools/macuda_release/README.md) for how model profiles are selected and configured, ToshLLM MC setup, uninstall instructions, and standalone use.
 
-## Use it with ToshLLM
+## Use it with ToshLLM MC
+
+This integration requires the [ToshLLM MC `mc-release` branch](https://github.com/buyddy/toshllm/tree/mc-release).
 
 1. Install the PolyStrata-mc release and the intel-mac-cuda driver kit.
-2. In ToshLLM, open **Settings → Engine → External**.
+2. In ToshLLM MC, open **Settings → Engine → External**.
 3. Set **External llama-server path** to the installed `strata-llama-server-mc` launcher. The installer prints its full path.
 4. Select a supported model and start the server.
 
-For model architectures with a PolyStrata-mc profile, the launcher uses `strata-poly` and the profile's settings. Other models can fall back to llama-server. ToshLLM's built-in agent tools and web chat do not carry over for models handled by the PolyStrata launcher; chat, client-provided tool calls, images, and the OpenAI and Anthropic APIs are supported. See [the ToshLLM guide](tools/macuda_release/README.md#use-it-from-toshllm) for details.
+For model architectures with a PolyStrata-mc profile, the launcher uses `strata-poly` and the profile's settings. Other models can fall back to llama-server. ToshLLM MC's built-in agent tools and web chat are unavailable for models handled by the PolyStrata launcher. The launcher supports chat, client-provided tool calls, images, and the OpenAI and Anthropic APIs. See [the launcher guide](tools/macuda_release/README.md#use-it-from-toshllm) for details.
 
-## Run it without ToshLLM
+## Run it without ToshLLM MC
 
 The installed launcher accepts llama-server-style arguments:
 
