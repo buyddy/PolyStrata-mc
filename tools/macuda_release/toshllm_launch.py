@@ -3,7 +3,9 @@
 ToshLLM starts its engine as `llama-server -m MODEL --host H --port P ...`. For a model whose GGUF architecture has
 a profile in profiles.json, this starts PolyStrata-mc's server (serve.server with strata-poly) instead, with the
 profile's settings. From ToshLLM's arguments it takes only the model, its draft model (-md), its mmproj (--mmproj),
---host and --port; every other ToshLLM setting is ignored. Every other model, and the tool calls ToshLLM makes
+--host, --port and the context (-c / --ctx-size: a token count, 128K / 1M taken too; 0 or none: the profile's
+max_ctx); every other ToshLLM setting is ignored. The profile's reasoning_effort is the thinking level of requests
+that name none. Every other model, and the tool calls ToshLLM makes
 (--list-cards, --version, --help), go to a llama-server: STRATA_FALLBACK_SERVER, else llama-server-mc, else ToshLLM's
 bundled one.
 
@@ -112,9 +114,9 @@ def gguf_meta(path, keys=("general.architecture", "general.name")):
 
 
 def parse(argv):
-    """ToshLLM's -m, -md, --mmproj, --host and --port (both `--flag value` and `--flag=value`)."""
+    """ToshLLM's -m, -md, --mmproj, --host, --port and -c (both `--flag value` and `--flag=value`)."""
     names = {"-m": "model", "--model": "model", "-md": "draft", "--model-draft": "draft", "--mmproj": "mmproj",
-             "--host": "host", "--port": "port"}
+             "--host": "host", "--port": "port", "-c": "ctx", "--ctx-size": "ctx"}
     got = {"host": "127.0.0.1", "port": "8080"}
     i = 0
     while i < len(argv):
@@ -129,6 +131,36 @@ def parse(argv):
             i += 1
         i += 1
     return got
+
+
+def context(v, default):
+    """llama.cpp's -c: a token count (128K / 1M are taken too, as QEmac's launcher takes them); 0, missing or
+    unreadable: the profile's (None: strata's own default)."""
+    s = str(v).strip().upper() if v is not None else "0"
+    mult = {"K": 1024, "M": 1024 * 1024}.get(s[-1:], 1)
+    try:
+        n = int(s[:-1] if mult > 1 else s) * mult
+    except ValueError:
+        log(f"-c {v!r} is not a token count: using {default}")
+        sys.stderr.write(f"strata-llama-server-mc: -c {v!r} is not a token count: using {default}\n")
+        n = 0
+    return n if n > 0 else default
+
+
+def lift(args, names):
+    """args without the options in names (`--opt value` or `--opt=value`), and the last value they had (None: none)."""
+    out, val, i = [], None, 0
+    while i < len(args):
+        k, eq, v = str(args[i]).partition("=")
+        if k in names and eq:
+            val = v
+        elif args[i] in names and i + 1 < len(args):
+            val = args[i + 1]
+            i += 1
+        else:
+            out.append(args[i])
+        i += 1
+    return out, val
 
 
 def companion(model, given, patterns, archs):
@@ -251,8 +283,22 @@ def main():
     mmproj = companion(model, got.get("mmproj"), prof.get("mmproj_files", []), ["clip"])
     threads = max(1, min(int(prof.get("threads", 8)), physical_cores() - 2))
 
-    args = ["--model", model] + list(prof["args"]) + ["--expert-profile", os.path.join(run, "expert-profile.txt"),
-                                                      "--threads", str(threads)]
+    # the context and the default thinking level are profile keys (max_ctx, reasoning_effort); a settings file from
+    # before them has them in "args" (--max-context / --ctx, --reasoning-effort), taken out and used the same way
+    pargs, old_ctx = lift(list(prof.get("args", [])), ("--max-context", "--ctx"))
+    pargs, old_effort = lift(pargs, ("--reasoning-effort",))
+    default_ctx = prof.get("max_ctx", old_ctx)
+    try:
+        default_ctx = int(default_ctx) if default_ctx not in (None, "") else None
+    except (TypeError, ValueError):
+        log(f"max_ctx {default_ctx!r} in the {arch} profile is not a token count: strata's default")
+        default_ctx = None
+    ctx = context(got.get("ctx"), default_ctx)
+    effort = prof.get("reasoning_effort", old_effort)
+    args = ["--model", model] + pargs + ["--expert-profile", os.path.join(run, "expert-profile.txt"),
+                                         "--threads", str(threads)]
+    if ctx:
+        args += ["--max-context", str(ctx)]
     if draft:
         args += ["--draft-model", draft]
     if dflash2:
@@ -262,6 +308,8 @@ def main():
     cfg = {"exe": STRATA_POLY, "args": args, "cwd": run, "tokenizer": tok,
            "model_name": slug, "display_name": stem, "arch": arch, "log": os.path.join(run, "strata.log"),
            "port": int(got["port"])}
+    if effort not in (None, ""):
+        cfg["reasoning_effort"] = effort   # the level of requests that name none (serve.server, #1641)
     vexe = STRATA_VISION
     if mmproj and prof.get("vision") and os.access(vexe, os.X_OK):
         cfg["vision"] = {"exe": vexe, "mmproj": mmproj, "model": model, "gpu": bool(prof.get("vision_gpu", True)),
@@ -270,7 +318,8 @@ def main():
     with open(cfg_path, "w") as f:
         json.dump(cfg, f, indent=1)
 
-    log(f"strata for {model} ({arch}) on {got['host']}:{got['port']}; draft {draft}; mmproj {mmproj}; {cfg_path}")
+    log(f"strata for {model} ({arch}) on {got['host']}:{got['port']}; context {ctx or 'default'}; "
+        f"reasoning effort {effort or 'default'}; draft {draft}; mmproj {mmproj}; {cfg_path}")
     sys.stderr.write(f"strata-llama-server-mc: PolyStrata-mc strata engine, profile {arch}, config {cfg_path} "
                      "(ToshLLM's other settings are not used)\n")
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")}

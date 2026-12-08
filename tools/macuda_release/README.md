@@ -35,21 +35,35 @@ sh install.sh
 What the launcher does:
 
 - **A model it has a profile for runs on strata.** The profile is chosen by the GGUF's architecture. From ToshLLM
-  it takes only the model, its draft model (`-md`), its mmproj (`--mmproj`), the host and the port. ToshLLM's other
-  settings (context, KV cache type, GPU layers, devices and so on) are not used; the profile decides them. If ToshLLM
+  it takes only the model, its draft model (`-md`), its mmproj (`--mmproj`), the host, the port and the context
+  (`-c` / `--ctx-size`: a token count, `128K` or `1M` taken too; `0` or none: the profile's `max_ctx`). ToshLLM's
+  other settings (KV cache type, GPU layers, devices and so on) are not used; the profile decides them. If ToshLLM
   names no draft model or mmproj, the launcher looks for one beside the model file.
 - **Every other model runs on llama-server**, with ToshLLM's settings unchanged. The launcher tries
   `$STRATA_FALLBACK_SERVER`, then `llama-server-mc` (llama-mc), then ToshLLM's bundled `llama-server`.
 
 | Architecture | Model | Settings |
 |---|---|---|
-| `qwen4exp` | Qwen4-35B-A3B | 175,000 context, Q8 KV cache, DFlash2 draft if a DFlash2 folder is beside the model (else MTP), image encoder, 256 MiB VRAM margin |
-| `inkling2_loop` | Inkling 2 Mini | 250,000 context, FP8 KV cache, DSpark draft (window 6), image encoder |
+| `qwen4exp` | Qwen4-35B-A3B | 175,000 context (default), thinking level low, Q8 KV cache, DFlash2 draft if a DFlash2 folder is beside the model (else MTP), image encoder, 256 MiB VRAM margin |
+| `inkling2_loop` | Inkling 2 Mini | 250,000 context (default), thinking level low, FP8 KV cache, DSpark draft (window 6), image encoder |
 
 The settings were measured on an RTX 3090 (24 GB) with 64 GB of RAM. To change them, edit
 `~/Library/Application Support/PolyStrata-mc/profiles.json`; the next server start uses it. The first start copies it
 from `profiles.json` in the install folder, which stays the default: delete your copy (or empty it) to go back to it.
 Installing a new release does not change your copy.
+
+Two keys of a profile are there to be changed:
+
+- `max_ctx`: the context when ToshLLM sends none (or `-c 0`). A larger context than the card holds with every
+  expert in VRAM (about 168K for Qwen4 with the Q8 KV cache) moves experts to the CPU, and decode slows.
+- `reasoning_effort`: the thinking level of requests that name none; a request's own level (ToshLLM's thinking
+  picker) wins. Qwen4: `off`, `low`, `high` or `xhigh` (`medium` is taken as `high`, `max` as `xhigh`). Inkling 2:
+  `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0 to 0.99. `null`: the model's own
+  default.
+
+A settings file from v0.1.6 or earlier has the context and the thinking level in `args` (`--max-context`,
+`--reasoning-effort`); the launcher still reads them there, and `-c` still wins. Delete the file (or empty it) to get
+the new keys.
 
 **DFlash2 for Qwen4.** A folder beside the model whose name matches `dflash2*` and that holds a DFlash2 drafter
 (`model.safetensors` and a `config.json` naming `DFlash2DraftModel`, as in `RadixArk/Qwen4-35B-A3B-Dflash2`) is
