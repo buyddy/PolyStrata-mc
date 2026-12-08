@@ -112,4 +112,5 @@ echo "Installed PolyStrata-mc $VERSION at $destination"
 echo "Launcher linked at $link"
 echo
 echo "ToshLLM: Settings > Engine > External, \"External llama-server path\" = $link"
-echo "Models with a profile in $destination/profiles.json run on strata; every other model on llama-server-mc."
+echo "Settings: ~/Library/Application Support/PolyStrata-mc/profiles.json (the first start copies $destination/profiles.json there)."
+echo "Models with a profile there run on strata; every other model on llama-server-mc."

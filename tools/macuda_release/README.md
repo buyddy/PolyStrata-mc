@@ -46,8 +46,10 @@ What the launcher does:
 | `qwen4exp` | Qwen4-35B-A3B | 175,000 context, Q8 KV cache, DFlash2 draft if a DFlash2 folder is beside the model (else MTP), image encoder, 256 MiB VRAM margin |
 | `inkling2_loop` | Inkling 2 Mini | 250,000 context, FP8 KV cache, DSpark draft (window 6), image encoder |
 
-The settings were measured on an RTX 3090 (24 GB) with 64 GB of RAM. To change them, edit `profiles.json` in the
-install folder; the next server start uses it.
+The settings were measured on an RTX 3090 (24 GB) with 64 GB of RAM. To change them, edit
+`~/Library/Application Support/PolyStrata-mc/profiles.json`; the next server start uses it. The first start copies it
+from `profiles.json` in the install folder, which stays the default: delete your copy (or empty it) to go back to it.
+Installing a new release does not change your copy.
 
 **DFlash2 for Qwen4.** A folder beside the model whose name matches `dflash2*` and that holds a DFlash2 drafter
 (`model.safetensors` and a `config.json` naming `DFlash2DraftModel`, as in `RadixArk/Qwen4-35B-A3B-Dflash2`) is

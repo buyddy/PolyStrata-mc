@@ -39,4 +39,4 @@ if [ -L "$link" ] && [ "$(readlink "$link")" = "$destination/bin/strata-llama-se
 fi
 echo "Removed $destination"
 echo "If ToshLLM's external engine points at $link, set it back to Bundled or to llama-server-mc."
-echo "Per-model files (tokenizers, expert profiles, logs) are kept in ~/Library/Application Support/PolyStrata-mc."
+echo "Your settings (profiles.json) and the per-model files (tokenizers, expert profiles, logs) are kept in ~/Library/Application Support/PolyStrata-mc."

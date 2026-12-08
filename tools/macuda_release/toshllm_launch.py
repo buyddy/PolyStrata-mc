@@ -10,6 +10,9 @@ bundled one.
 Per-model files (the tokenizer read out of the GGUF, the expert profile, the engine log and the run config) are kept
 in ~/Library/Application Support/PolyStrata-mc/models/<model>/.
 
+The settings are ~/Library/Application Support/PolyStrata-mc/profiles.json. When it is missing or empty, the first run
+copies the default there: profiles.json of the installed release (or of tools/macuda_release/ in a checkout).
+
 It runs from the installed release (bin/, lib/, terminal/, venv/, profiles.json) or from a PolyStrata-mc checkout
 (tools/macuda_release/ here; the engine from engine/build-macuda, the image encoder from terminal/build-vision).
 """
@@ -17,6 +20,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -25,19 +29,20 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 if os.path.isfile(os.path.join(HERE, "..", "..", "engine", "CMakeLists.txt")):    # a checkout: tools/macuda_release
     REPO = os.path.realpath(os.path.join(HERE, "..", ".."))
-    PROFILES = os.path.join(HERE, "profiles.json")
+    DEFAULT_PROFILES = os.path.join(HERE, "profiles.json")
     TERMINAL = os.path.join(REPO, "terminal")
     STRATA_POLY = os.environ.get("STRATA_POLY", os.path.join(REPO, "engine", "build-macuda", "strata-poly"))
     STRATA_VISION = os.environ.get("STRATA_VISION", os.path.join(TERMINAL, "build-vision", "bin", "strata-vision"))
     WRAPPER = os.path.join(HERE, "strata-llama-server-mc")
 else:                                                                               # the release: lib/
     ROOT = os.path.dirname(HERE)
-    PROFILES = os.path.join(ROOT, "profiles.json")
+    DEFAULT_PROFILES = os.path.join(ROOT, "profiles.json")
     TERMINAL = os.path.join(ROOT, "terminal")
     STRATA_POLY = os.path.join(ROOT, "bin", "strata-poly")
     STRATA_VISION = os.path.join(ROOT, "bin", "strata-vision")
     WRAPPER = os.path.join(ROOT, "bin", "strata-llama-server-mc")
 DATA = os.path.expanduser(os.environ.get("POLYSTRATA_MC_DATA", "~/Library/Application Support/PolyStrata-mc"))
+PROFILES = os.path.join(DATA, "profiles.json")
 LOG = os.path.expanduser("~/Library/Logs/PolyStrata-mc/toshllm-launch.log")
 PASSTHROUGH = {"--version", "--help", "-h", "--list-devices", "--list-cards", "--usage"}
 FALLBACKS = [os.path.expanduser("~/.local/bin/llama-server-mc"), "/usr/local/bin/llama-server-mc",
@@ -192,6 +197,15 @@ def physical_cores():
         return os.cpu_count() or 4
 
 
+def profiles_file():
+    """The user's settings in DATA; when missing or empty, a copy of the default (the release's or the checkout's)."""
+    if not os.path.isfile(PROFILES) or os.path.getsize(PROFILES) == 0:
+        os.makedirs(DATA, exist_ok=True)
+        shutil.copyfile(DEFAULT_PROFILES, PROFILES)
+        log(f"settings: copied {DEFAULT_PROFILES} to {PROFILES}")
+    return PROFILES
+
+
 def main():
     argv = sys.argv[1:]
     got = parse(argv)
@@ -201,7 +215,7 @@ def main():
     if not model or not os.path.isfile(model):
         fallback(argv, f"no model file ({model})")
     arch = gguf_meta(model).get("general.architecture")
-    with open(PROFILES) as f:
+    with open(profiles_file()) as f:
         profiles = json.load(f)["profiles"]
     prof = profiles.get(arch or "")
     if prof is None:
