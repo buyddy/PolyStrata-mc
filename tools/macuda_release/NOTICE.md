@@ -1,6 +1,6 @@
 # Notices
 
-PolyStrata-mc is a fork of PolyStrata (MIT License, `LICENSE`), itself built on Strata.
+PolyStrata-mc is a fork of PolyStrata (MIT License, `LICENSE`), itself built on the Strata project.
 
 This release also contains:
 

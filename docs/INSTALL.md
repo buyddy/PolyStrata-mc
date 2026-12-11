@@ -1,8 +1,8 @@
 # Installing PolyStrata
 
 Everything about installing, starting, updating and configuring PolyStrata, on Windows and Linux, with an NVIDIA or an
-AMD graphics card. The short version is in the [README](../README.md#install); an AI coding assistant can do all of
-this for you with [AI_SETUP.md](AI_SETUP.md). A Mac: [MAC.md](MAC.md).
+AMD graphics card. An AI coding assistant can guide installation using [AI_SETUP.md](AI_SETUP.md). For Mac setup,
+see the guides for [Apple Silicon](MAC.md) or [Intel Macs with NVIDIA CUDA](MAC_INTEL_CUDA.md).
 
 > **On this page:** [What you need](#what-you-need) · [Windows](#windows) · [Linux](#linux) ·
 > [AMD cards](#amd-cards) · [Several cards](#two-or-three-cards) · [Older CPUs](#older-cpus-experimental) ·

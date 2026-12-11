@@ -137,7 +137,7 @@ were 8K, 46K and 110K tokens long. Speeds are in tokens per second.
 
 - Ampere (`sm_86`) only, one NVIDIA card. RTX 40 and 50 cards would need the shim and the kernels built for `sm_89`
   or `sm_120a`; that is untested.
-- Only `strata-poly` and the models it runs. The Strata engine for Qwen3.8-Flash-Next (`strata`) does not run
+- Only `strata-poly` and the models it runs. The Strata project's engine for Qwen3.8-Flash-Next (`strata`) does not run
   correctly on this shim yet.
 - Not set up by `setup.sh`: build and configure by hand as above.
 - The shim talks to the firmware server you installed. A later intel-mac-cuda driver kit could change that protocol;
