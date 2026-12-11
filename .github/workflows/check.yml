@@ -3,6 +3,7 @@ name: Checks
 # The fast checks (tools/check), one job per step so a failure names its step: the CPU CMake preset and the Python suites.
 # No GPU, no model and no download of weights.  The config snapshot has its own workflow (snapshot.yml)
 # and the backend compile checks theirs (backends.yml).  Run the same thing by hand:  python tools/check --only <step>
+# PolyStrata-mc runs the Intel macOS lane automatically. The upstream Linux and Windows lanes are manual.
 
 on:
   push:
@@ -63,6 +64,7 @@ concurrency:
 
 jobs:
   linux:
+    if: github.event_name == 'workflow_dispatch'
     name: Linux / ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -99,6 +101,7 @@ jobs:
           retention-days: 7
 
   windows:
+    if: github.event_name == 'workflow_dispatch'
     name: Windows / ${{ matrix.name }}
     runs-on: windows-2022
     timeout-minutes: 120
@@ -137,10 +140,9 @@ jobs:
           retention-days: 7
 
   macos:
-    # Cheap and useful (the audit found Python fixtures reading the Mac's own paths), but this job has not run on a
-    # Mac runner yet: it reports and does not block until its first green run.
-    name: macOS / ${{ matrix.name }}
-    runs-on: macos-15
+    # Run the Python tools on the architecture PolyStrata-mc ships.
+    name: Intel macOS / ${{ matrix.name }}
+    runs-on: macos-15-intel
     timeout-minutes: 60
     continue-on-error: true
     strategy:
