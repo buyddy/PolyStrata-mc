@@ -325,6 +325,8 @@ def main():
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")}
     # ToshLLM reads each request's speeds from llama-server's "slot print_timing:" lines in the server's output
     env.setdefault("STRATA_REQUEST_LINES", "llama")
+    if prof.get("debug"):   # the engine's running notes and the macuda shim's, in the engine log (run/strata.log)
+        env["STRATA_DEBUG"] = env["TINYNV_DEBUG"] = "1"
     cmd = [sys.executable, "-m", "serve.server", "--engine", "strata", "--config", cfg_path,
            "--host", got["host"], "--port", got["port"]]
     if os.environ.get("POLYSTRATA_MC_DRY_RUN"):
