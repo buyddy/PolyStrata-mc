@@ -5235,6 +5235,48 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DEBUG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/debug_log.hpp",
+     "line": 15,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 2400
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 2402
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e648f02e08",
+   "first_date": "2026-12-11",
+   "since": "v0.1.11",
+   "last_commit": "e648f02e08",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "",
+   "note": "Off by default. Set STRATA_DEBUG=1 or pass --debug to strata-poly for detailed logs about cache and GPU memory activity. The engine also enables macuda shim diagnostics unless TINYNV_DEBUG is already set.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DECODE_TIMING",
    "backends": [
     "cuda-hip",
