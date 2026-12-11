@@ -10,8 +10,8 @@ these libraries in place of NVIDIA's CUDA runtime and cuBLAS:
 They talk to the card through intel-mac-cuda's kernel extension and its firmware server, `tinygpu-fw-server`. Both
 must be installed first; see [docs/MAC_INTEL_CUDA.md](../../docs/MAC_INTEL_CUDA.md).
 
-**Source:** <https://github.com/buyddy/intel-mac-cuda> at commit `fb3d8d6` ("macuda shim: reserve the card address
-window in host memory"). Copied unchanged, in the same layout as there, so the shim's relative includes work as they are:
+**Source:** <https://github.com/buyddy/intel-mac-cuda> at commit `c96cf38` ("Driver kit 0.2.5: virtual memory
+management (firmware server 1.5.0)"). Copied unchanged, in the same layout as there, so the shim's relative includes work as they are:
 
 - `vendor/macuda/cuda-shim/`: only the files git tracks there
 - `vendor/macuda/LICENSE`, `LICENSE.tinygrad` and `NOTICE`
@@ -21,8 +21,10 @@ window in host memory"). Copied unchanged, in the same layout as there, so the s
 The copy is kept here so this repository builds on its own, whatever intel-mac-cuda's later versions change.
 
 **Firmware server protocol.** The shim speaks `fw_proto.h` to the `tinygpu-fw-server` you installed. That server
-came with intel-mac-cuda's driver kit, not from this repository. At `fe95e5a` the server is version 1.4.0. If a
-later driver kit changes the protocol, update this copy to match.
+came with intel-mac-cuda's driver kit, not from this repository. At `c96cf38` the server is version 1.5.0, which
+adds virtual memory management (`cuMem*`): with it, strata-poly grows its attention cache with the conversation and
+gives the room back afterwards. With an older server everything else works and the attention cache is allocated in
+full at load, as before. If a later driver kit changes the protocol, update this copy to match.
 
 **To update:** copy the same paths from a newer intel-mac-cuda commit. Then rebuild the shim
 (`tools/build_macuda_shim.sh`) and the engine, and change the commit above.
