@@ -6,6 +6,7 @@
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
+#include "debug_log.hpp"
 #include "engine.hpp"
 #include "sampler.hpp"
 #include "guesses.hpp"
@@ -540,7 +541,7 @@ struct Session {
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
-            std::fprintf(stderr, "strata-poly: the attention caches gave back %.2f GiB that this request and the one "
+            STRATA_DEBUG_LOG("strata-poly: the attention caches gave back %.2f GiB that this request and the one "
                                  "before do not reach; the expert cache %d -> %d experts\n",
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
@@ -1546,7 +1547,7 @@ int serve(Session& ss) {
                 engine.resize_cache((int) reserve);
                 engine.refreeze_experts();
                 const long long free_mib = (long long) engine.vram_free_mib();
-                std::fprintf(stderr, "strata-poly: VRAM %d MiB kept free: the expert cache %d -> %d of %d experts "
+                STRATA_DEBUG_LOG("strata-poly: VRAM %d MiB kept free: the expert cache %d -> %d of %d experts "
                                      "(%.2f of %.2f GiB), %lld MiB free now, in %.0f ms\n",
                              engine.reserve_mib(), before, engine.cached_experts(), engine.full_experts(),
                              engine.cached_gib(), engine.full_gib(), free_mib, ms_since(t0));
@@ -1832,7 +1833,7 @@ int serve(Session& ss) {
                 piece_t0 = Clock::now();
                 const int had = engine.cached_experts();
                 if (engine.mind_vram())
-                    std::fprintf(stderr, "strata-poly: the expert cache %d -> %d experts (%.2f GiB) for the VRAM free "
+                    STRATA_DEBUG_LOG("strata-poly: the expert cache %d -> %d experts (%.2f GiB) for the VRAM free "
                                          "now, %lld MiB left\n",
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
                 ss.maybe_shrink_host_ram(false);
@@ -2155,6 +2156,9 @@ void usage() {
     std::fprintf(stderr,
                  "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
+                 "  --debug                print the engine's running notes too: the attention caches growing and\n"
+                 "                         giving VRAM back, experts moving on and off the card, recordings (also\n"
+                 "                         STRATA_DEBUG=1; default: only errors, warnings and the summaries)\n"
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
                  "                         CPUs; all of them in a container with a CPU quota)\n"
                  "  --vram-reserve-mib N   VRAM left free beside the expert cache, 256 at least (default: a\n"
@@ -2389,6 +2393,22 @@ int main(int argc, char** argv) {
 #endif
     }
 #endif
+    // --debug / STRATA_DEBUG=1: the running notes too (debug_log.hpp), and the macuda shim's (TINYNV_DEBUG)
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--debug") == 0) {
+#ifdef _WIN32
+            _putenv_s("STRATA_DEBUG", "1");
+#else
+            setenv("STRATA_DEBUG", "1", 1);
+#endif
+        }
+    if (strata::poly::debug_on()) {
+#ifdef _WIN32
+        if (!std::getenv("TINYNV_DEBUG")) _putenv_s("TINYNV_DEBUG", "1");
+#else
+        setenv("TINYNV_DEBUG", "1", 0);
+#endif
+    }
     Options o;
     CacheFlags cache;
     Sampling s;
@@ -2436,6 +2456,7 @@ int main(int argc, char** argv) {
         else if (a == "--cold-lut") o.cold_lut = true;
         else if (a == "--cold-q2-lut") o.cold_q2_lut = true;
         else if (a == "--no-graphs") o.graphs = false;
+        else if (a == "--debug") {}   // read before this loop
         else if (a == "--kv-whole") o.kv_grow = false;
         else if (a == "--kv-resident") o.kv_resident = std::atoi(val());
         else if (a == "--basinkv" || a == "--kv-sparse") o.basinkv = true;

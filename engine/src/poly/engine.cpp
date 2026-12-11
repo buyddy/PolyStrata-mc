@@ -1,6 +1,7 @@
 // src/poly/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "debug_log.hpp"
 #include "basinkv.hpp"
 #include "device_pick.hpp"
 #include "stage_copy.hpp"
@@ -2275,6 +2276,7 @@ void Engine::shrink_cache(size_t bytes) {
     };
     std::vector<Held> past;
     std::vector<std::vector<Held>> low((size_t) n_trade_);   // the cached ones before the cut, by slot size
+    size_t top = 0;   // where the last slot kept ends: the slots after the cut go, and the part of one the cut lands in
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0) continue;
@@ -2282,7 +2284,10 @@ void Engine::shrink_cache(size_t bytes) {
             const uint8_t* s = L.slot[(size_t) e];
             if (!s) continue;
             if ((size_t) (s - exp_) + L.slot_bytes > end) past.push_back(held(il, e));
-            else low[(size_t) L.trade].push_back(held(il, e));
+            else {
+                low[(size_t) L.trade].push_back(held(il, e));
+                top = std::max(top, (size_t) (s - exp_) + L.slot_bytes);
+            }
         }
     }
     std::sort(past.begin(), past.end(), more);
@@ -2308,8 +2313,11 @@ void Engine::shrink_cache(size_t bytes) {
     }
     sync_st("the expert cache");
     vmm_unmap(arena_, cut);
-    if (cut > kTail) zero_vram(exp_ + end, kTail);
-    exp_at_ = std::min(exp_at_, end);
+    // grow_cache() adds slots at exp_at_ only, so exp_at_ goes back to the end of the last slot kept, not to the
+    // cut: the space between them would otherwise be lost to the cache until the next load, and with the arena
+    // reserved for every expert and no more, the experts it would hold could never come back.
+    exp_at_ = std::min(exp_at_, top);
+    if (cut > exp_at_) zero_vram(exp_ + exp_at_, cut - exp_at_);   // the tail past the last slot
     staged_il_ = -1;
     ring_il_ = -1;
     drop_ring_next();
@@ -2929,7 +2937,7 @@ void Engine::fill_expert_cache() {
     };
     // STRATA_GPU_EXPERTS=0 caches nothing: its line (FNV's starting value, no pairs) is printed here, before the
     // returns below for a cache of no bytes, so that every N prints one
-    if (expert_cap_ == 0) std::fprintf(stderr, "strata-poly: cache set 0 experts fnv %016llx\n", 14695981039346656037ULL);
+    if (expert_cap_ == 0) STRATA_DEBUG_LOG("strata-poly: cache set 0 experts fnv %016llx\n", 14695981039346656037ULL);
     if (!claim_later && free_b <= reserve) return short_of(0, 0);
 
     struct Cand {
@@ -2994,7 +3002,7 @@ void Engine::fill_expert_cache() {
         const bool budgeted = vpool_claim_to_budget(reserve, cap, by_budget);
         if (!budgeted) vpool_claim(cap);
         pool_claimed_ = vpool_bytes() > 0;   // a card with nothing to spare keeps the maps that create their handles
-        std::fprintf(stderr, "strata-poly: VRAM pool: %zu MiB claimed for the run (the card had %zu MiB free; margin left "
+        STRATA_DEBUG_LOG("strata-poly: VRAM pool: %zu MiB claimed for the run (the card had %zu MiB free; margin left "
                              "outside it %d MiB, %s; the most the model can use: %zu MiB)\n",
                      vpool_bytes() >> 20, free_b >> 20, reserve_mib_,
                      budgeted ? "under the OS's budget for this process" : "of the card's free VRAM", limit >> 20);
@@ -3161,7 +3169,7 @@ void Engine::fill_expert_cache() {
                     for (const size_t v : {il, e}) h = (h ^ (uint32_t) v) * 1099511628211ULL;
                     ++n;
                 }
-        std::fprintf(stderr, "strata-poly: cache set %d experts fnv %016llx\n", n, (unsigned long long) h);
+        STRATA_DEBUG_LOG("strata-poly: cache set %d experts fnv %016llx\n", n, (unsigned long long) h);
     }
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced) {
@@ -3382,8 +3390,7 @@ bool Engine::mind_card_vram() {
         }
         held_is_budget();
         if (released > 0 || need_arena > 0) {
-            std::fprintf(stderr,
-                         "strata-poly: VRAM pressure guard: dxgi=%llu/%llu MiB cuda_free=%llu MiB -> "
+            STRATA_DEBUG_LOG("strata-poly: VRAM pressure guard: dxgi=%llu/%llu MiB cuda_free=%llu MiB -> "
                          "arena=%zu MiB vpool=%zu MiB released=%zu MiB\n",
                          (unsigned long long) (snap.dxgi_usage_bytes >> 20),
                          (unsigned long long) (snap.dxgi_budget_bytes >> 20),
@@ -3412,6 +3419,11 @@ bool Engine::mind_card_vram() {
         }
         return grow_cache((size_t) dec.grow_budget_bytes) > 0;
     }
+    if (cached_ < full_cached_)   // this card's
+        STRATA_DEBUG_LOG("strata-poly: the expert cache holds (%d of %d experts): %llu MiB free, keeps %llu MiB and "
+                         "two attention-cache steps of %zu MiB; grows from %zu MiB more\n",
+                         cached_, full_cached_, (unsigned long long) (snap.cuda_free_bytes >> 20),
+                         (unsigned long long) (dec.grow_margin_bytes >> 20), cur_kv_step >> 20, kArenaPiece >> 20);
     return false;
 }
 
@@ -3605,7 +3617,7 @@ void Engine::trim_stage() {
     const size_t piece = stage_map_.pieces.empty() ? kArenaPiece : stage_map_.pieces.front().second;
     const size_t had = stage_map_.mapped, now = up_to(want + 256 + kTail, piece);
     if (now + kArenaPiece > had) {   // less than a piece of the cache to gain
-        std::fprintf(stderr, "strata-poly: the expert staging buffer stays at %zu MiB: a call may copy %zu MiB "
+        STRATA_DEBUG_LOG("strata-poly: the expert staging buffer stays at %zu MiB: a call may copy %zu MiB "
                              "(%d experts spare a layer for %zu MiB the cache may still give up)\n",
                      stage_bytes_ >> 20, want >> 20, spare, kv_left >> 20);
         return;
@@ -3625,7 +3637,7 @@ void Engine::trim_stage() {
     const bool frozen = std::exchange(freeze_experts_, false);
     const int took = expert_cap_ < 0 ? grow_cache(freed) : 0;
     freeze_experts_ = frozen;
-    std::fprintf(stderr, "strata-poly: the expert staging buffer %zu -> %zu MiB (the most a layer's call copies); the "
+    STRATA_DEBUG_LOG("strata-poly: the expert staging buffer %zu -> %zu MiB (the most a layer's call copies); the "
                          "expert cache %d -> %d experts\n",
                  was >> 20, stage_bytes_ >> 20, before, before + took);
 #endif
@@ -3700,12 +3712,24 @@ int Engine::grow_cache(size_t bytes, bool later) {
             cands.push_back({il, e, used / (double) L.slot_bytes});
         }
     }
-    if (cands.empty()) return 0;
+    if (cands.empty()) {
+        if (cached_ < full_cached_)
+            STRATA_DEBUG_LOG("strata-poly: the expert cache holds %d of %d experts, and no other is free to take a slot\n",
+                             cached_, full_cached_);
+        return 0;
+    }
     try {
         vmm_map(arena_, std::min(arena_.mapped + bytes, arena_.reserved), kArenaPiece, "the expert cache");
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error& e) {
+        STRATA_DEBUG_LOG("strata-poly: the expert cache did not grow by %zu MiB (%zu experts outside it): %s\n",
+                         bytes >> 20, cands.size(), e.what());
     }
-    if (arena_.mapped < exp_at_ + kTail) return 0;
+    if (arena_.mapped < exp_at_ + kTail) {
+        STRATA_DEBUG_LOG("strata-poly: the expert cache has no room to grow into (%zu MiB mapped, %zu MiB in use, "
+                         "%zu MiB asked, %zu experts outside it)\n",
+                         arena_.mapped >> 20, (exp_at_ + kTail) >> 20, bytes >> 20, cands.size());
+        return 0;
+    }
     zero_vram(exp_ + exp_at_, arena_.mapped - exp_at_);   // the new slots' tails
     std::stable_sort(cands.begin(), cands.end(),
                      [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
@@ -3717,6 +3741,10 @@ int Engine::grow_cache(size_t bytes, bool later) {
         room -= n;
         taken.push_back(c);
     }
+    if (taken.empty())
+        STRATA_DEBUG_LOG("strata-poly: the expert cache grew into %zu KiB, too little for any of the %zu experts outside "
+                         "it (arena %zu of %zu MiB mapped, slots end at %zu MiB)\n",
+                         room >> 10, cands.size(), arena_.mapped >> 20, arena_.reserved >> 20, exp_at_ >> 20);
     std::sort(taken.begin(), taken.end(),
               [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
     for (const Cand& c : taken) {
@@ -9630,7 +9658,7 @@ size_t Engine::drop_recordings() {
         rec_made_.erase(g);
     }
     rec_dropped_ += gone.size();
-    std::fprintf(stderr, "strata-poly: recordings: dropped %zu made before this call, %zu held; %zu dropped, %zu runs "
+    STRATA_DEBUG_LOG("strata-poly: recordings: dropped %zu made before this call, %zu held; %zu dropped, %zu runs "
                          "unrecorded in all\n",
                  gone.size(), rec_made_.size(), rec_dropped_, rec_unrecorded_);
     return gone.size();
@@ -9655,7 +9683,7 @@ void Engine::graph_room() {
         shrink_cache(kArenaPiece);
         held_is_budget();
         rec_room_mib_ += (int) (kArenaPiece >> 20);
-        std::fprintf(stderr, "strata-poly: VRAM for recordings: the expert cache %d -> %d experts, %lld -> %lld MiB "
+        STRATA_DEBUG_LOG("strata-poly: VRAM for recordings: the expert cache %d -> %d experts, %lld -> %lld MiB "
                              "free (%d MiB more kept free from now on)\n",
                      had, cached_, (long long) before, (long long) vram_free_mib(), rec_room_mib_);
     } else {
@@ -9748,7 +9776,7 @@ void* Engine::record_step(const std::function<void()>& work) {
     if (step_used_.size() > step_cap_) trim_step_graphs(step_cap_ / 4 * 3, false);
     if (step_dropped_ == 0 && step_used_.size() >= 2 * std::max<size_t>(step_logged_, 128)) {   // the size, for the cap
         step_logged_ = step_used_.size();
-        std::fprintf(stderr, "strata-poly: step recordings: %zu held, %.1f MiB (%.0f KiB each), cap %zu\n",
+        STRATA_DEBUG_LOG("strata-poly: step recordings: %zu held, %.1f MiB (%.0f KiB each), cap %zu\n",
                      step_used_.size(), step_bytes_ / 1048576.0, step_bytes_ / 1024.0 / (double) step_used_.size(),
                      step_cap_);
     }
@@ -9784,7 +9812,7 @@ void Engine::trim_step_graphs(size_t keep, bool all) {
         step_used_.erase(g);
     }
     step_dropped_ += gone.size();
-    std::fprintf(stderr, "strata-poly: step recordings: dropped %zu, %zu held (cap %zu); %zu made, %zu dropped, %zu runs "
+    STRATA_DEBUG_LOG("strata-poly: step recordings: dropped %zu, %zu held (cap %zu); %zu made, %zu dropped, %zu runs "
                          "unrecorded in all\n",
                  gone.size(), step_used_.size(), step_cap_, step_made_, step_dropped_, step_unrecorded_);
 }

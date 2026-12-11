@@ -1,4 +1,4 @@
-/* macuda_compat.c - Additional CUDA Runtime, CUDA Driver (VMM stubs), and cuBLAS
+/* macuda_compat.c - Additional CUDA Runtime, CUDA Driver (VMM through the shim), and cuBLAS
  * entry points needed by PolyStrata on macOS x86_64 via intel-mac-cuda (macuda).
  */
 #include <stddef.h>
@@ -8,6 +8,7 @@
 #include <cuda_runtime_api.h>
 #include <cublas_v2.h>
 #include "tinynv.h"
+#include "tinycudart_vmm.h"
 
 #undef cudaStreamCreate
 #undef cudaStreamCreateWithPriority
@@ -33,6 +34,7 @@ extern int tinycudart_host_owns(const void *p);
 extern int tinycudart_device_owns(const void *p);
 extern int tinycudart_host_mapped(const void *p);
 extern tinynv_device_t tinycudart_device(void);
+extern int tinycudart_current_device(void);
 extern int tinycudart_lookup_var(const void *hostVar, tinynv_module_t *mod_out,
                                  const char **name_out, size_t *size_out);
 extern void tinycudart_set_error(int e);
@@ -282,29 +284,41 @@ cudaError_t cudaOccupancyMaxActiveClusters(int *numClusters, const void *func,
   return cudaErrorNotSupported;
 }
 
+/* --- CUDA Driver API: the few entry points the engine resolves through cudaGetDriverEntryPoint ---
+ * Virtual memory management (cuMem*) goes to the shim's tinycudart_vmm_*, which needs a firmware server with VMM
+ * (tinygpu-fw-server 1.5.0+). Without one, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED reads 0 and the
+ * engine keeps its path without VMM, as before; TINYCUDART_VMM=0 forces that path. Shareable handles (export and
+ * import between processes) are not offered. */
+static void *driver_entry(const char *symbol);
+
+static cudaError_t entry_point(const char *symbol, void **funcPtr, enum cudaDriverEntryPointQueryResult *driverStatus) {
+  void *p = symbol ? driver_entry(symbol) : NULL;
+  if (funcPtr) *funcPtr = p;
+  if (driverStatus) *driverStatus = p ? cudaDriverEntryPointSuccess : cudaDriverEntryPointSymbolNotFound;
+  if (!funcPtr) {
+    tinycudart_set_error(cudaErrorInvalidValue);
+    return cudaErrorInvalidValue;
+  }
+  /* a symbol this layer does not offer fails as it always has here, so a caller that checks only the return value
+   * never takes a null function */
+  tinycudart_set_error(p ? cudaSuccess : cudaErrorNotSupported);
+  return p ? cudaSuccess : cudaErrorNotSupported;
+}
+
 cudaError_t cudaGetDriverEntryPoint(const char *symbol, void **funcPtr, unsigned long long flags,
                                     enum cudaDriverEntryPointQueryResult *driverStatus) {
-  (void)symbol;
   (void)flags;
-  if (funcPtr) *funcPtr = NULL;
-  if (driverStatus) *driverStatus = cudaDriverEntryPointSymbolNotFound;
-  tinycudart_set_error(cudaErrorNotSupported);
-  return cudaErrorNotSupported;
+  return entry_point(symbol, funcPtr, driverStatus);
 }
 
 cudaError_t cudaGetDriverEntryPointByVersion(const char *symbol, void **funcPtr, unsigned int cudaVersion,
                                              unsigned long long flags,
                                              enum cudaDriverEntryPointQueryResult *driverStatus) {
-  (void)symbol;
   (void)cudaVersion;
   (void)flags;
-  if (funcPtr) *funcPtr = NULL;
-  if (driverStatus) *driverStatus = cudaDriverEntryPointSymbolNotFound;
-  tinycudart_set_error(cudaErrorNotSupported);
-  return cudaErrorNotSupported;
+  return entry_point(symbol, funcPtr, driverStatus);
 }
 
-/* --- CUDA Driver API (VMM cleanly disabled on macuda) --- */
 CUresult CUDAAPI cuDeviceGet(CUdevice *device, int ordinal) {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || ordinal < 0 || ordinal >= count) {
@@ -315,10 +329,9 @@ CUresult CUDAAPI cuDeviceGet(CUdevice *device, int ordinal) {
 }
 
 CUresult CUDAAPI cuDeviceGetAttribute(int *pi, CUdevice_attribute attrib, CUdevice dev) {
-  (void)dev;
   if (!pi) return CUDA_ERROR_INVALID_VALUE;
   if (attrib == CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED) {
-    *pi = 0;
+    *pi = tinycudart_vmm_supported((int)dev) ? 1 : 0;
     return CUDA_SUCCESS;
   }
   *pi = 0;
@@ -332,55 +345,122 @@ CUresult CUDAAPI cuGetErrorString(CUresult error, const char **pStr) {
     case CUDA_ERROR_NOT_SUPPORTED: *pStr = "operation not supported (macuda)"; break;
     case CUDA_ERROR_INVALID_DEVICE: *pStr = "invalid device"; break;
     case CUDA_ERROR_INVALID_VALUE: *pStr = "invalid argument"; break;
+    case CUDA_ERROR_OUT_OF_MEMORY: *pStr = "out of memory"; break;
     default: *pStr = "macuda driver error"; break;
   }
   return CUDA_SUCCESS;
 }
 
+static CUresult vmm_result(int rc) {
+  switch (rc) {
+    case TINYCUDART_VMM_OK: return CUDA_SUCCESS;
+    case TINYCUDART_VMM_INVALID: return CUDA_ERROR_INVALID_VALUE;
+    case TINYCUDART_VMM_NOMEM: return CUDA_ERROR_OUT_OF_MEMORY;
+    case TINYCUDART_VMM_UNSUPPORTED: return CUDA_ERROR_NOT_SUPPORTED;
+    default: return CUDA_ERROR_UNKNOWN;
+  }
+}
+
+/* where a cuMemCreate allocation lives: 0 the card (id = its ordinal), 1 pinned host memory the card maps, -1 refused */
+static int vmm_location(const CUmemAllocationProp *prop, int *ord) {
+  if (!prop || prop->type != CU_MEM_ALLOCATION_TYPE_PINNED) return -1;
+  switch (prop->location.type) {
+    case CU_MEM_LOCATION_TYPE_DEVICE:
+      *ord = prop->location.id;
+      return 0;
+    case CU_MEM_LOCATION_TYPE_HOST:
+    case CU_MEM_LOCATION_TYPE_HOST_NUMA:
+    case CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT:
+      *ord = tinycudart_current_device();
+      return 1;
+    default:
+      return -1;
+  }
+}
+
 CUresult CUDAAPI cuMemGetAllocationGranularity(size_t *granularity, const CUmemAllocationProp *prop,
                                                CUmemAllocationGranularity_flags option) {
-  (void)prop;
-  (void)option;
-  if (granularity) *granularity = 0;
-  return CUDA_ERROR_NOT_SUPPORTED;
+  (void)option;   /* minimum and recommended are the same: the 2 MiB large page */
+  int ord = 0;
+  if (!granularity || vmm_location(prop, &ord) < 0) return CUDA_ERROR_INVALID_VALUE;
+  if (!tinycudart_vmm_supported(ord)) {
+    *granularity = 0;
+    return CUDA_ERROR_NOT_SUPPORTED;
+  }
+  *granularity = tinycudart_vmm_granularity();
+  return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuMemAddressReserve(CUdeviceptr *ptr, size_t size, size_t alignment, CUdeviceptr addr,
                                      unsigned long long flags) {
-  (void)size; (void)alignment; (void)addr; (void)flags;
-  if (ptr) *ptr = 0;
-  return CUDA_ERROR_NOT_SUPPORTED;
+  (void)addr;   /* a hint CUDA may ignore */
+  if (!ptr || flags) return CUDA_ERROR_INVALID_VALUE;
+  uint64_t va = 0;
+  CUresult r = vmm_result(tinycudart_vmm_reserve(&va, size, alignment));
+  *ptr = r == CUDA_SUCCESS ? (CUdeviceptr)va : 0;
+  return r;
 }
 
 CUresult CUDAAPI cuMemAddressFree(CUdeviceptr ptr, size_t size) {
-  (void)ptr; (void)size;
-  return CUDA_ERROR_NOT_SUPPORTED;
+  return vmm_result(tinycudart_vmm_free((uint64_t)ptr, size));
 }
 
 CUresult CUDAAPI cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
                              const CUmemAllocationProp *prop, unsigned long long flags) {
-  (void)size; (void)prop; (void)flags;
-  if (handle) *handle = 0;
-  return CUDA_ERROR_NOT_SUPPORTED;
+  int ord = 0;
+  if (!handle || flags) return CUDA_ERROR_INVALID_VALUE;
+  *handle = 0;
+  const int host = vmm_location(prop, &ord);
+  if (host < 0) return CUDA_ERROR_INVALID_VALUE;
+  if (prop->requestedHandleTypes != CU_MEM_HANDLE_TYPE_NONE) return CUDA_ERROR_NOT_SUPPORTED;
+  void *h = NULL;
+  CUresult r = vmm_result(tinycudart_vmm_create(&h, size, host, ord));
+  if (r == CUDA_SUCCESS) *handle = (CUmemGenericAllocationHandle)(uintptr_t)h;
+  return r;
 }
 
 CUresult CUDAAPI cuMemRelease(CUmemGenericAllocationHandle handle) {
-  (void)handle;
-  return CUDA_ERROR_NOT_SUPPORTED;
+  return vmm_result(tinycudart_vmm_release((void *)(uintptr_t)handle));
 }
 
 CUresult CUDAAPI cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
                           CUmemGenericAllocationHandle handle, unsigned long long flags) {
-  (void)ptr; (void)size; (void)offset; (void)handle; (void)flags;
-  return CUDA_ERROR_NOT_SUPPORTED;
+  if (flags) return CUDA_ERROR_INVALID_VALUE;
+  return vmm_result(tinycudart_vmm_map((uint64_t)ptr, size, offset, (void *)(uintptr_t)handle));
 }
 
 CUresult CUDAAPI cuMemUnmap(CUdeviceptr ptr, size_t size) {
-  (void)ptr; (void)size;
-  return CUDA_ERROR_NOT_SUPPORTED;
+  return vmm_result(tinycudart_vmm_unmap((uint64_t)ptr, size));
 }
 
+/* The card maps everything read-write the moment cuMemMap returns, so access is only checked: read-write for the
+ * card that owns the range. Read-only, none, and access for another card are refused rather than pretended. */
 CUresult CUDAAPI cuMemSetAccess(CUdeviceptr ptr, size_t size, const CUmemAccessDesc *desc, size_t count) {
-  (void)ptr; (void)size; (void)desc; (void)count;
-  return CUDA_ERROR_NOT_SUPPORTED;
+  if (!desc || count == 0) return CUDA_ERROR_INVALID_VALUE;
+  const int ord = tinycudart_current_device();
+  for (size_t i = 0; i < count; i++) {
+    if (desc[i].location.type != CU_MEM_LOCATION_TYPE_DEVICE) return CUDA_ERROR_INVALID_VALUE;
+    if (desc[i].location.id != ord || desc[i].flags != CU_MEM_ACCESS_FLAGS_PROT_READWRITE)
+      return CUDA_ERROR_NOT_SUPPORTED;
+  }
+  return vmm_result(tinycudart_vmm_access((uint64_t)ptr, size));
+}
+
+static void *driver_entry(const char *symbol) {
+  static const struct { const char *name; void *fn; } table[] = {
+    {"cuDeviceGet", (void *)cuDeviceGet},
+    {"cuDeviceGetAttribute", (void *)cuDeviceGetAttribute},
+    {"cuGetErrorString", (void *)cuGetErrorString},
+    {"cuMemGetAllocationGranularity", (void *)cuMemGetAllocationGranularity},
+    {"cuMemAddressReserve", (void *)cuMemAddressReserve},
+    {"cuMemAddressFree", (void *)cuMemAddressFree},
+    {"cuMemCreate", (void *)cuMemCreate},
+    {"cuMemRelease", (void *)cuMemRelease},
+    {"cuMemMap", (void *)cuMemMap},
+    {"cuMemUnmap", (void *)cuMemUnmap},
+    {"cuMemSetAccess", (void *)cuMemSetAccess},
+  };
+  for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++)
+    if (strcmp(table[i].name, symbol) == 0) return table[i].fn;
+  return NULL;
 }
