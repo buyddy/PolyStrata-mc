@@ -46,7 +46,7 @@ What the launcher does:
 
 | Architecture | Model | Settings |
 |---|---|---|
-| `qwen4exp` | Qwen4-35B-A3B | 262,144 context (default), thinking level low, Q8 KV cache, DFlash2 draft if a DFlash2 folder is beside the model (else MTP), image encoder, 256 MiB VRAM margin |
+| `qwen4exp` | Qwen4-35B-A3B | 1,048,576 context (default), thinking level low, Q8 KV cache, DFlash2 draft if a DFlash2 folder is beside the model (else MTP), image encoder, 256 MiB VRAM margin |
 | `inkling2_loop` | Inkling 2 Mini | 1,048,576 context (default), thinking level low, FP8 KV cache, DSpark draft (window 6), image encoder |
 
 The settings were measured on an RTX 3090 (24 GB) with 64 GB of RAM. To change them, edit
