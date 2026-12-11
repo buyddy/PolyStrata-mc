@@ -8,7 +8,9 @@ through [intel-mac-cuda](https://github.com/buyddy/intel-mac-cuda). Everything i
 
 - An Intel Mac or Hackintosh with an RTX 30 series card (Ampere, `sm_86`). Other NVIDIA cards are not supported by
   this build.
-- intel-mac-cuda's driver kit, installed and running: `tinygpu-fw-server status` shows your card.
+- intel-mac-cuda's driver kit, installed and running: `tinygpu-fw-server status` shows your card. Driver kit 0.2.5
+  or later (firmware server 1.5.0) lets the context grow with the conversation; with an older one the whole context
+  is set aside at start (see `max_ctx` below).
 - Python 3.10 or newer, from python.org or Homebrew. With the Python version named in `python/PYTHON-VERSION`, the
   install is offline; with another version, the installer downloads the Python packages from PyPI.
 - Optional: an AMD card, which runs the image encoder with Metal. Without one, set `"vision_gpu": false` in
@@ -44,8 +46,8 @@ What the launcher does:
 
 | Architecture | Model | Settings |
 |---|---|---|
-| `qwen4exp` | Qwen4-35B-A3B | 175,000 context (default), thinking level low, Q8 KV cache, DFlash2 draft if a DFlash2 folder is beside the model (else MTP), image encoder, 256 MiB VRAM margin |
-| `inkling2_loop` | Inkling 2 Mini | 250,000 context (default), thinking level low, FP8 KV cache, DSpark draft (window 6), image encoder |
+| `qwen4exp` | Qwen4-35B-A3B | 262,144 context (default), thinking level low, Q8 KV cache, DFlash2 draft if a DFlash2 folder is beside the model (else MTP), image encoder, 256 MiB VRAM margin |
+| `inkling2_loop` | Inkling 2 Mini | 1,048,576 context (default), thinking level low, FP8 KV cache, DSpark draft (window 6), image encoder |
 
 The settings were measured on an RTX 3090 (24 GB) with 64 GB of RAM. To change them, edit
 `~/Library/Application Support/PolyStrata-mc/profiles.json`; the next server start uses it. The first start copies it
@@ -54,8 +56,12 @@ Installing a new release does not change your copy.
 
 Two keys of a profile are there to be changed:
 
-- `max_ctx`: the context when ToshLLM sends none (or `-c 0`). A larger context than the card holds with every
-  expert in VRAM (about 168K for Qwen4 with the Q8 KV cache) moves experts to the CPU, and decode slows.
+- `max_ctx`: the context when ToshLLM sends none (or `-c 0`). With firmware server 1.5.0 the context takes VRAM
+  only as a conversation reaches it, and gives it back when the next request is shorter. Up to about 240K tokens
+  (Qwen4) or 250K (Inkling 2) every expert stays in VRAM; past that the least-used experts move to the CPU to make
+  room, decode slows (Inkling 2 at a 606K-token prompt: 7.7 tok/s), and they come back once the long conversation
+  ends. With an older firmware server the whole context is set aside at start, so a `max_ctx` past those numbers
+  slows every request: use 168000 for Qwen4 and 230000 for Inkling 2 there.
 - `reasoning_effort`: the thinking level of requests that name none; a request's own level (ToshLLM's thinking
   picker) wins. Qwen4: `off`, `low`, `high` or `xhigh` (`medium` is taken as `high`, `max` as `xhigh`). Inkling 2:
   `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0 to 0.99. `null`: the model's own

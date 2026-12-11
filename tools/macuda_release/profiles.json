@@ -3,7 +3,7 @@
  "profiles": {
   "qwen4exp": {
    "title": "Qwen4-35B-A3B",
-   "max_ctx": 175000,
+   "max_ctx": 262144,
    "reasoning_effort": "low",
    "args": ["--kv", "q8_0", "--no-expert-metal", "--vram-reserve-mib", "256"],
    "threads": 12,
@@ -18,7 +18,7 @@
   },
   "inkling2_loop": {
    "title": "Inkling 2 Mini",
-   "max_ctx": 250000,
+   "max_ctx": 1048576,
    "reasoning_effort": "low",
    "args": ["--kv", "fp8", "--no-expert-metal", "--vram-reserve-mib", "256", "--window", "6"],
    "threads": 12,
