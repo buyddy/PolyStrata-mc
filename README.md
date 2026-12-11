@@ -41,6 +41,17 @@ PolyStrata-mc ran **Inkling 2 Mini 26B (Q4_K_M)** at **105.2 tok/s** in ToshLLM 
 
 ![ToshLLM MC showing Inkling 2 Mini 26B generating at 105.2 tok/s with a 256K context in PolyStrata](assets/polystrata-mc-inkling-2-mini-256k.png)
 
+## Elastic KV with VMM
+
+PolyStrata-mc now uses elastic KV allocation through virtual memory management (VMM). Set a model's maximum context length without reserving VRAM for its entire KV cache from the start. When context is small, generation speed remains the same as with the full KV cache resident in VRAM. At longer context lengths, VMM lets KV memory be committed as needed instead of reserving VRAM for the full maximum from the start.
+
+These ToshLLM MC server cards show generation speed at a configured **1,024K context** on an RTX 3090 with a Radeon RX Vega 64. PolyStrata generated at **113.8 tok/s** with Inkling 2 Mini 26B (Q4_K_M), using **20.8 GB of 32 GB VRAM**, and **198.7 tok/s** with Qwen4-35B-A3B (IQ4_NL), using **23.9 GB**.
+
+![PolyStrata generating Qwen4-35B-A3B with IQ4_NL at 198.7 tok/s and 1,024K context, using 23.9 GB of 32 GB VRAM](assets/polystrata-mc-elastic-kv-iq4-nl.png)
+
+![PolyStrata generating Inkling 2 Mini 26B with Q4_K_M at 113.8 tok/s and 1,024K context, using 20.8 GB of 32 GB VRAM](assets/polystrata-mc-elastic-kv-q4-k-m.png)
+
+
 ## Requirements
 
 - Intel Mac or Hackintosh running macOS 15 or newer.
