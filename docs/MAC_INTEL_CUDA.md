@@ -20,7 +20,7 @@ If the Mac also has an AMD card, PolyStrata-mc can run the image encoder on it w
   `tinygpu-fw-server` firmware server. Follow its
   [installation guide](https://github.com/buyddy/intel-mac-cuda/blob/main/docs/kext-install.md), then check that
   `tinygpu-fw-server status` shows your card. This repository contains the client side only: a copy of the shim in
-  [third_party/intel-mac-cuda](../third_party/intel-mac-cuda/README.md), taken at intel-mac-cuda commit `c96cf38`
+  [third_party/intel-mac-cuda](../third_party/intel-mac-cuda/README.md), taken at intel-mac-cuda commit `8e730e5`
   (firmware server 1.5.0; driver kit 0.2.5 or later lets the attention cache grow and shrink with the conversation).
 - **LLVM 20.1.7 for Intel macOS**, with `bin/clang`, `bin/clang++` and `lib/libLLVMDemangle.a`. This is the toolchain
   intel-mac-cuda's build guide uses.
