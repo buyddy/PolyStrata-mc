@@ -29,10 +29,44 @@ int main(void) {
   tinycudart_hostpool_stats(&st); CHECK(st.slabs == 2, "dedicated: slabs=%zu", st.slabs);
   cudaFreeHost(huge); CHECK(cudaMallocHost(&huge, 100 << 20) == cudaSuccess, "100 MB again");
   tinycudart_hostpool_stats(&st); CHECK(st.slabs == 2, "dedicated reused: slabs=%zu", st.slabs); cudaFreeHost(huge);
-  // 4. the unsupported host APIs fail the way ggml expects (error, then cudaGetLastError clears it)
-  char buf[4096]; CHECK(cudaHostRegister(buf, sizeof buf, cudaHostRegisterPortable) == cudaErrorNotSupported, "HostRegister");
-  CHECK(cudaGetLastError() == cudaErrorNotSupported && cudaGetLastError() == cudaSuccess, "last error clears");
-  CHECK(cudaHostUnregister(buf) == cudaSuccess, "HostUnregister"); CHECK(cudaFreeHost(NULL) == cudaSuccess, "free NULL");
+  // 4. mapped host memory. On the null device the "GPU address" is a host address, which lets this check what matters on
+  // the card too: the device pointer of a registered range sees the caller's writes, and the caller's bytes survive both ways.
+  { int a = -1; CHECK(cudaDeviceGetAttribute(&a, cudaDevAttrCanUseHostPointerForRegisteredMem, 0) == cudaSuccess && a == 0,
+                      "registered memory has its own device address (attr %d)", a); }
+  void *mp = NULL, *md = NULL, *md2 = NULL, *plain = NULL;
+  CHECK(cudaHostAlloc(&mp, 3000, cudaHostAllocMapped) == cudaSuccess && mp, "HostAlloc mapped");
+  CHECK(cudaHostGetDevicePointer(&md, mp, 0) == cudaSuccess && md, "devptr of mapped");
+  CHECK(cudaHostGetDevicePointer(&md2, (char *)mp + 100, 0) == cudaSuccess && (char *)md2 == (char *)md + 100, "devptr inside mapped");
+  CHECK(cudaMallocHost(&plain, 4096) == cudaSuccess, "plain pinned");
+  CHECK(cudaHostGetDevicePointer(&md2, plain, 0) == cudaErrorInvalidValue && cudaGetLastError() == cudaErrorInvalidValue &&
+        cudaGetLastError() == cudaSuccess, "plain pinned memory has no device pointer, and the error clears");
+  CHECK(cudaFreeHost(mp) == cudaSuccess && cudaFreeHost(plain) == cudaSuccess, "free mapped and plain");
+  {
+    const size_t RN = 3 * 4096 + 100;
+    char *rb = malloc(RN + 8192), *r = rb + 1000;   // not page aligned on either end: neighbours ride along
+    for (size_t i = 0; i < RN; i++) r[i] = (char)(i * 7);
+    rb[10] = 42;                                     // a neighbour's byte, before the range
+    CHECK(cudaHostRegister(r, RN, cudaHostRegisterMapped) == cudaSuccess, "HostRegister");
+    int same = 1; for (size_t i = 0; i < RN; i++) same &= r[i] == (char)(i * 7);
+    CHECK(same && rb[10] == 42, "contents survive registration");
+    char *rd = NULL; CHECK(cudaHostGetDevicePointer((void **)&rd, r, 0) == cudaSuccess && rd, "devptr of registered");
+    r[5] = 99; CHECK(rd && rd[5] == 99, "a write through the caller's pointer shows at the device pointer");
+    if (rd) { rd[7] = 77; CHECK(r[7] == 77, "and the other way round"); }
+    char *rd2 = NULL; CHECK(cudaHostGetDevicePointer((void **)&rd2, r + 4000, 0) == cudaSuccess && rd2 == rd + 4000, "devptr inside registered");
+    CHECK(cudaHostRegister(r + 10, 100, 0) == cudaErrorHostMemoryAlreadyRegistered, "overlap refused"); (void)cudaGetLastError();
+    CHECK(cudaHostUnregister(r) == cudaSuccess, "HostUnregister");
+    same = 1; for (size_t i = 0; i < RN; i++) same &= r[i] == (i == 5 ? 99 : i == 7 ? 77 : (char)(i * 7));
+    CHECK(same && rb[10] == 42, "contents survive unregistering");
+    CHECK(cudaHostGetDevicePointer((void **)&rd, r, 0) == cudaErrorInvalidValue, "no devptr after unregistering"); (void)cudaGetLastError();
+    CHECK(cudaHostUnregister(r) == cudaErrorHostMemoryNotRegistered, "second unregister refused"); (void)cudaGetLastError();
+    // without cudaHostRegisterMapped: accepted for copies, nothing pinned, so no device pointer
+    CHECK(cudaHostRegister(r, RN, cudaHostRegisterPortable) == cudaSuccess, "HostRegister without Mapped");
+    CHECK(cudaHostGetDevicePointer((void **)&rd, r, 0) == cudaErrorInvalidValue, "no devptr for a copy-only registration"); (void)cudaGetLastError();
+    r[1] = 11; CHECK(r[1] == 11 && r[5] == 99, "memory untouched by a copy-only registration");
+    CHECK(cudaHostUnregister(r) == cudaSuccess, "copy-only unregister");
+    free(rb);
+  }
+  CHECK(cudaFreeHost(NULL) == cudaSuccess, "free NULL");
   // 5. cuBLAS links, finds its kernel in the embedded cubin, and launches on the null device
   cublasHandle_t h = NULL; CHECK(cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && h, "cublasCreate");
   // A 48x48x48 GEMM: the kernel's 16x16 blocks give a 3x3 grid, so this launch is MULTI-block on purpose. On Blackwell a kernel
@@ -101,6 +135,33 @@ int main(void) {
           cudaStreamEndCapture(NULL, &gr) == cudaErrorStreamCaptureInvalidated, "a synchronise inside a capture is refused and spoils it");
     (void)cudaGetLastError();
     CHECK(cudaGraphExecDestroy(ge) == cudaSuccess, "graph exec destroys"); }
+  // a capture spreads to a stream that waits on an event recorded inside it, and that stream's work joins the graph
+  { extern size_t tinycudart_graph_nodes(cudaGraph_t); cudaStream_t s2 = NULL, s3 = NULL; cudaEvent_t fork = NULL, join = NULL;
+    cudaGraph_t gr = NULL; cudaGraphExec_t ge = NULL; enum cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking); cudaStreamCreateWithFlags(&s3, cudaStreamNonBlocking);
+    cudaEventCreateWithFlags(&fork, cudaEventDisableTiming); cudaEventCreateWithFlags(&join, cudaEventDisableTiming);
+    CHECK(cudaStreamBeginCapture(s2, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "multi-stream capture begins");
+    CHECK(cudaMemsetAsync(C, 0, 64, s2) == cudaSuccess && cudaEventRecord(fork, s2) == cudaSuccess, "origin records a node and a fork event");
+    CHECK(cudaStreamIsCapturing(s3, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone, "the side stream is not capturing before its wait");
+    CHECK(cudaStreamWaitEvent(s3, fork, 0) == cudaSuccess && cudaStreamIsCapturing(s3, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusActive,
+          "a wait on the fork event joins the side stream to the capture");
+    CHECK(cudaMemsetAsync(B, 0, 64, s3) == cudaSuccess && cudaEventRecord(join, s3) == cudaSuccess && cudaStreamWaitEvent(s2, join, 0) == cudaSuccess,
+          "the side stream records a node and joins back");
+    CHECK(cudaStreamSynchronize(s3) == cudaErrorStreamCaptureUnsupported, "a synchronise of a joined stream is refused");
+    (void)cudaGetLastError();
+    CHECK(cudaStreamEndCapture(s2, &gr) == cudaErrorStreamCaptureInvalidated, "and spoils the capture");
+    (void)cudaGetLastError();
+    CHECK(cudaStreamBeginCapture(s2, cudaStreamCaptureModeThreadLocal) == cudaSuccess && cudaMemsetAsync(C, 0, 64, s2) == cudaSuccess &&
+          cudaEventRecord(fork, s2) == cudaSuccess && cudaStreamWaitEvent(s3, fork, 0) == cudaSuccess && cudaMemsetAsync(B, 0, 64, s3) == cudaSuccess &&
+          cudaEventRecord(join, s3) == cudaSuccess && cudaStreamWaitEvent(s2, join, 0) == cudaSuccess && cudaMemsetAsync(A, 0, 64, s2) == cudaSuccess &&
+          cudaStreamEndCapture(s2, &gr) == cudaSuccess && gr, "fork, side work, join, more work: the capture ends with a graph");
+    CHECK(tinycudart_graph_nodes(gr) == 3, "the graph holds the side stream's node with the origin's two (%zu nodes)", tinycudart_graph_nodes(gr));
+    CHECK(cudaStreamIsCapturing(s3, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone, "the side stream left the capture with its origin");
+    CHECK(cudaStreamWaitEvent(s3, fork, 0) == cudaSuccess && cudaStreamIsCapturing(s3, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone,
+          "after the capture, a wait on its old event is an ordinary wait");
+    CHECK(cudaGraphInstantiate(&ge, gr, 0) == cudaSuccess && cudaGraphLaunch(ge, s2) == cudaSuccess && cudaStreamSynchronize(s2) == cudaSuccess,
+          "the multi-stream graph replays on its origin stream");
+    cudaGraphExecDestroy(ge); cudaGraphDestroy(gr); cudaStreamDestroy(s2); cudaStreamDestroy(s3); }
   CHECK(cudaGetLastError() == cudaSuccess && cudaPeekAtLastError() == cudaSuccess, "error state clean");
   printf("runtime surface: streams, events, async copies, fills, props, attrs exercised on the null device\n");
   tinycudart_hostpool_stats(&st);

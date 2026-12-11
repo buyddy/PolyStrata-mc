@@ -10,8 +10,8 @@ these libraries in place of NVIDIA's CUDA runtime and cuBLAS:
 They talk to the card through intel-mac-cuda's kernel extension and its firmware server, `tinygpu-fw-server`. Both
 must be installed first; see [docs/MAC_INTEL_CUDA.md](../../docs/MAC_INTEL_CUDA.md).
 
-**Source:** <https://github.com/buyddy/intel-mac-cuda> at commit `fe95e5a` ("cuda-shim: fold in the PolyStrata client
-changes"). Copied unchanged, in the same layout as there, so the shim's relative includes work as they are:
+**Source:** <https://github.com/buyddy/intel-mac-cuda> at commit `fb3d8d6` ("macuda shim: reserve the card address
+window in host memory"). Copied unchanged, in the same layout as there, so the shim's relative includes work as they are:
 
 - `vendor/macuda/cuda-shim/`: only the files git tracks there
 - `vendor/macuda/LICENSE`, `LICENSE.tinygrad` and `NOTICE`

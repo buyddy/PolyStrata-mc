@@ -39,6 +39,17 @@ tinynv_device_t tinynv_runtime_device(void);
 tinynv_status_t tinynv_init_socket(const char *socket_path);
 int             tinynv_device_count(void);
 tinynv_status_t tinynv_device_get(tinynv_device_t* out, int ordinal);
+// SEVERAL CARDS IN ONE PROCESS. Each card is a slot with its own firmware-server session (one socket per card, as the
+// server's device manifest lists them), its own queues and its own lock, so threads driving different cards do not
+// wait on each other. tinynv_init_socket opens slot 0; tinynv_device_open opens any slot on the socket given (the same
+// socket twice gives two sessions on one card, which is how a two-card program is exercised with one). Opening an open
+// slot returns it again. Streams and events belong to the card they were created on; a module and its kernels belong to
+// none and are uploaded to each card on its first launch there, each card with its own copy of the module's data.
+#define TINYNV_MAX_DEVICES 8
+tinynv_status_t tinynv_device_open(int ordinal, const char *socket_path, tinynv_device_t *out);
+int             tinynv_device_index(tinynv_device_t);
+tinynv_device_t tinynv_stream_device(tinynv_stream_t);
+tinynv_device_t tinynv_event_device(tinynv_event_t);
 // props the cudart shim needs for cudaGetDeviceProperties/DeviceGetAttribute
 typedef struct {
   char name[256]; int cc_major, cc_minor; int sm_count; int warp_size;
@@ -91,6 +102,20 @@ tinynv_status_t tinynv_memset(tinynv_stream_t, tinynv_devptr_t dst, int value, s
 // pinned host memory (honours the dext 32-segment DMA cap; may return TINYNV_ERR_INVALID → shim falls back to pageable)
 tinynv_status_t tinynv_host_alloc(tinynv_device_t, size_t, void** out);
 tinynv_status_t tinynv_host_free(tinynv_device_t, void*);
+// Host memory the card reads and writes directly ("mapped" pinned memory): *host is this process's mapping of the pages,
+// *dev the GPU address of the same pages. The firmware server allocates them (pinned by the kext, mapped into the card's
+// address space) and shares them with this process. uncached: the card does not keep the pages in its L2, so a flag the
+// host writes is seen by a polling kernel and the other way round. On the null device *dev is *host. *handle is what
+// tinynv_host_free_mapped takes back; it waits for the engine to go idle first, as tinynv_free does.
+tinynv_status_t tinynv_host_alloc_mapped(tinynv_device_t, size_t, int uncached, void** host, tinynv_devptr_t* dev,
+                                         void** handle);
+tinynv_status_t tinynv_host_free_mapped(tinynv_device_t, void* handle);
+// The same pages mapped into ANOTHER card as well: memory `owner` allocated with tinynv_host_alloc_mapped (its handle),
+// given a GPU address in `other`'s address space (*dev; each card's differs) - what cudaHostAllocPortable promises a
+// multi-card program. *other_handle goes back through tinynv_host_free_mapped(other, ...), before the owner's is freed.
+// On the null device *dev is the host pointer; for owner == other it is the owner's own mapping.
+tinynv_status_t tinynv_host_map_on(tinynv_device_t owner, void *handle, tinynv_device_t other, tinynv_devptr_t *dev,
+                                   void **other_handle);
 
 // streams / events / launch
 tinynv_status_t tinynv_stream_create(tinynv_device_t, tinynv_stream_t* out);
@@ -147,7 +172,26 @@ tinynv_status_t tinynv_set_keepalive_kernel(tinynv_device_t, tinynv_kernel_t);
 // the launch nodes. begin answers TINYNV_ERR_UNSUPPORTED when the driver will not record (the knob is off, the null
 // device, a chain shape a recording cannot rely on): the caller then replays launch by launch.
 typedef struct tinynv_graph *tinynv_graph_t;
+// TINYNV_DEBUG=1: the start-up settings, kernel placements, per-capture notes and the exit statistics are printed.
+// Off (the default), only what went wrong is: errors, refusals, stall reports, faults.
+int tinynv_debug(void);
+#define TINYNV_INFO(...) do { if (tinynv_debug()) fprintf(stderr, __VA_ARGS__); } while (0)
+// The card's virtual addresses: every allocation (this driver's own and a firmware server session's) lies in
+// [TINYNV_GPU_VA_BASE, TINYNV_GPU_VA_BASE + TINYNV_GPU_VA_SIZE). The same numbers are ordinary addresses in this process,
+// and macOS hands them out once a process maps more than ~60 GB (a 20 GB table copy, model files, pinned pools), so
+// a pointer's value alone could not tell a GPU address from a host one: cudaPointerGetAttributes called a KV range on
+// the card "host" and a CPU memcpy wrote to it (QEngine's archive restore, SIGSEGV), and cudaMemcpyDefault can take a
+// host buffer for the card's. tinynv_reserve_gpu_window reserves the window in this process (no access, no memory) so
+// the host never maps there; it runs when the library loads and again from the open paths (once).
+#define TINYNV_GPU_VA_BASE 0x1000000000ull
+#define TINYNV_GPU_VA_SIZE (1ull << 44)
+void tinynv_reserve_gpu_window(void);
 tinynv_status_t tinynv_graph_begin(tinynv_stream_t);
+// begin with the caller's estimate of the recording's size in bytes (0: the driver guesses from earlier recordings).
+// Recordings share one arena (TINYNV_GRAPH_ARENA_MB); one that finds no room evicts the least recently replayed.
+tinynv_status_t tinynv_graph_begin_hint(tinynv_stream_t, uint64_t bytes);
+// An evicted recording cannot be launched: the caller frees it and records the token again.
+int tinynv_graph_evicted(tinynv_graph_t);
 tinynv_status_t tinynv_graph_end(tinynv_stream_t, tinynv_graph_t *out);
 tinynv_status_t tinynv_graph_launch(tinynv_stream_t, tinynv_graph_t);
 void tinynv_graph_free(tinynv_stream_t, tinynv_graph_t);
@@ -173,6 +217,11 @@ tinynv_status_t tinynv_mem_info(tinynv_device_t, uint64_t *free_bytes, uint64_t 
 // module does not define, a symbol that is not a data object, and zero-initialised .nv.global data, which the loader
 // does not lay out.
 tinynv_status_t tinynv_get_global(tinynv_module_t, const char *name, tinynv_devptr_t *addr, size_t *size);
+// The same on a named card: each card has its own copy of the module's data (tinynv_get_global answers for the card the
+// module was loaded against, slot 0 unless told otherwise).
+tinynv_status_t tinynv_get_global_on(tinynv_device_t, tinynv_module_t, const char *name, tinynv_devptr_t *addr, size_t *size);
+// The names of the module's data objects (malloc'd array of malloc'd strings; free both). Returns the count, or -1.
+int tinynv_module_globals(tinynv_module_t, char ***names);
 tinynv_status_t tinynv_stream_wait_event(tinynv_stream_t, tinynv_event_t);
 // the hot path. params is one contiguous blob laid out per tinynv_kernel_info (param_base..). dyn_smem in bytes.
 tinynv_status_t tinynv_launch(tinynv_stream_t, tinynv_kernel_t,

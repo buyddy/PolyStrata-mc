@@ -44,6 +44,8 @@ extern void tinycudart_count_copy(int kind, unsigned long long n);
 extern void tinycudart_count_sync_flushed(void);   // a synchronise the driver said needed no wait: flushed and answered
 // the graph subset (graph.c): is this driver stream being captured, and the recorders the paths below hand off to
 extern int tinycudart_capturing_nv(tinynv_stream_t s);
+extern int tinycudart_capture_event_record(const void *e, tinynv_stream_t s);   // graph.c: an event recorded in a capture carries it
+extern int tinycudart_capture_wait(tinynv_stream_t s, const void *e);           // graph.c: a wait on such an event joins the capture
 extern cudaError_t tinycudart_capture_launch(tinynv_kernel_t k, const char *name, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned smem, const void *params, size_t plen);
 extern cudaError_t tinycudart_capture_memcpy(void *dst, const void *src, size_t n, int kind);
 extern cudaError_t tinycudart_capture_memset(void *p, int v, size_t n);
@@ -132,10 +134,10 @@ static tinynv_device_props_t props(void) {
 cudaError_t cudaStreamCreateWithFlags(cudaStream_t *s, unsigned flags) { (void)flags; tinynv_stream_t t = NULL; tinynv_status_t r = tinynv_stream_create(tinycudart_device(), &t); *s = (cudaStream_t)t; return S(r); }
 cudaError_t cudaStreamDestroy(cudaStream_t s) { return (uintptr_t)s > 2 ? S(tinynv_stream_destroy((tinynv_stream_t)s)) : E(cudaSuccess); }
 cudaError_t cudaStreamSynchronize(cudaStream_t s) { if (tinycudart_capturing_nv(st(s))) return tinycudart_capture_refuse(); double _t0=tinycudart_now_ns(); cudaError_t _r; { tinycudart_count_sync(); TRACE("streamSynchronize %p", (void *)s); if (!tinynv_stream_needs_wait(st(s))) { tinycudart_count_sync_flushed(); _r=S(tinynv_stream_flush(st(s))); } else _r=S(tinynv_stream_sync(st(s))); } tinycudart_time_api(3, tinycudart_now_ns()-_t0); return _r; }
-cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned flags) { if (tinycudart_capturing_nv(st(s))) return E(cudaSuccess); double _t0=tinycudart_now_ns(); cudaError_t _r; { (void)flags; _r=S(tinynv_stream_wait_event(st(s), (tinynv_event_t)e)); } tinycudart_time_api(5, tinycudart_now_ns()-_t0); return _r; }
+cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned flags) { if (tinycudart_capture_wait(st(s), e)) return E(cudaSuccess); double _t0=tinycudart_now_ns(); cudaError_t _r; { (void)flags; _r=S(tinynv_stream_wait_event(st(s), (tinynv_event_t)e)); } tinycudart_time_api(5, tinycudart_now_ns()-_t0); return _r; }
 cudaError_t cudaEventCreateWithFlags(cudaEvent_t *e, unsigned flags) { (void)flags; tinynv_event_t t = NULL; tinynv_status_t r = tinynv_event_create(tinycudart_device(), &t); *e = (cudaEvent_t)t; return S(r); }
 cudaError_t cudaEventDestroy(cudaEvent_t e) { (void)e; return E(cudaSuccess); } // the contract has no event destroy; a timeline value is a few bytes, kept for the process lifetime
-cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s) { if (tinycudart_capturing_nv(st(s))) return E(cudaSuccess); double _t0=tinycudart_now_ns(); cudaError_t _r; { _r=S(tinynv_event_record((tinynv_event_t)e, st(s))); } tinycudart_time_api(4, tinycudart_now_ns()-_t0); return _r; }
+cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s) { if (tinycudart_capture_event_record(e, st(s))) return E(cudaSuccess); double _t0=tinycudart_now_ns(); cudaError_t _r; { _r=S(tinynv_event_record((tinynv_event_t)e, st(s))); } tinycudart_time_api(4, tinycudart_now_ns()-_t0); return _r; }
 cudaError_t cudaEventSynchronize(cudaEvent_t e) { tinycudart_capture_note("cudaEventSynchronize"); double _t0=tinycudart_now_ns(); cudaError_t _r; { tinycudart_count_sync(); TRACE("eventSynchronize %p", (void *)e); _r=S(tinynv_event_sync((tinynv_event_t)e)); } tinycudart_time_api(6, tinycudart_now_ns()-_t0); return _r; }
 cudaError_t cudaEventQuery(cudaEvent_t e) {
   if (!e) return E(cudaErrorInvalidValue);
@@ -219,7 +221,7 @@ static tinynv_status_t copy(tinynv_stream_t s, void *dst, const void *src, size_
   // null device, cc 0) falls through to the copy engine path below, so nothing changes there.
   static int d2dk = -1;
   if (d2dk < 0) { const char *e = getenv("TINYCUDART_D2D_KERNEL"); d2dk = !(e && *e == '0');
-    fprintf(stderr, d2dk ? "[tinycudart] device-to-device copies run as a kernel on the compute queue (the default; "
+    TINYNV_INFO(d2dk ? "[tinycudart] device-to-device copies run as a kernel on the compute queue (the default; "
                            "TINYCUDART_D2D_KERNEL=0 for the copy engine)\n"
                          : "[tinycudart] device-to-device copies stay on the copy engine (TINYCUDART_D2D_KERNEL=0)\n"); }
   if (d2dk && kind == cudaMemcpyDeviceToDevice && n) {
@@ -236,7 +238,41 @@ static tinynv_status_t copy(tinynv_stream_t s, void *dst, const void *src, size_
   }
 }
 cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t n, enum cudaMemcpyKind kind, cudaStream_t s) { if (tinycudart_capturing_nv(st(s))) return tinycudart_capture_memcpy(dst, src, n, (int)kind); tinycudart_capture_offstream("cudaMemcpyAsync on another stream", st(s)); double _t0=tinycudart_now_ns(); cudaError_t _r; { TRACE("memcpyAsync kind=%d %zu bytes stream=%p", (int)kind, n, (void *)s); tinycudart_count_copy((int)kind, n); _r=S(copy(st(s), dst, src, n, kind)); } tinycudart_time_api(0, tinycudart_now_ns()-_t0); return _r; }
-cudaError_t cudaMemcpyPeerAsync(void *dst, int ddev, const void *src, int sdev, size_t n, cudaStream_t s) { if (ddev != sdev || ddev != tinycudart_current_device()) return E(cudaErrorNotSupported); tinycudart_capture_note("cudaMemcpyPeerAsync"); return S(copy(st(s), dst, src, n, cudaMemcpyDeviceToDevice)); } // one device
+// Between two cards, through host memory: the cards cannot address each other (no peer access is offered), so the
+// source card's bytes come down to a bounce buffer and go up to the destination card. The download waits for the work
+// queued on the source card before it (each card runs one in-order queue, whatever the stream), so the copy follows
+// what the caller queued before it on `s`, as CUDA orders it; the upload is queued on the destination card behind its
+// earlier work, and the destination card's later work follows it. The host thread blocks for the download, which is
+// the one difference from CUDA: a source card that is waiting for something this thread has yet to issue waits for
+// ever, so a program must not peer-copy out of a card that is spinning on its peer.
+extern tinynv_device_t tinycudart_device_on(int ord);
+extern tinynv_stream_t tinycudart_default_stream_on(int ord);
+cudaError_t cudaMemcpyPeerAsync(void *dst, int ddev, const void *src, int sdev, size_t n, cudaStream_t s) {
+  tinycudart_capture_note("cudaMemcpyPeerAsync");
+  int count = 0;
+  cudaGetDeviceCount(&count);
+  if (ddev < 0 || sdev < 0 || ddev >= count || sdev >= count) return E(cudaErrorInvalidDevice);
+  if (!n) return E(cudaSuccess);
+  tinynv_stream_t given = st(s);
+  const int on = tinynv_device_index(tinynv_stream_device(given));
+  if (ddev == sdev) {
+    tinynv_stream_t q = on == sdev ? given : tinycudart_default_stream_on(sdev);
+    return q ? S(copy(q, dst, src, n, cudaMemcpyDeviceToDevice)) : E(cudaErrorNoDevice);
+  }
+  tinynv_stream_t sq = on == sdev ? given : tinycudart_default_stream_on(sdev);
+  tinynv_stream_t dq = on == ddev ? given : tinycudart_default_stream_on(ddev);
+  if (!sq || !dq) return E(cudaErrorNoDevice);
+  static _Thread_local unsigned char *bounce; static _Thread_local size_t bounce_n;
+  if (bounce_n < n) {
+    unsigned char *b = realloc(bounce, n);
+    if (!b) return E(cudaErrorMemoryAllocation);
+    bounce = b; bounce_n = n;
+  }
+  TRACE("memcpyPeer CUDA%d -> CUDA%d %zu bytes (through host memory)", sdev, ddev, n);
+  tinynv_status_t r = tinynv_memcpy_dtoh(sq, bounce, (tinynv_devptr_t)src, n);
+  if (r == TINYNV_OK) r = tinynv_memcpy_htod(dq, (tinynv_devptr_t)dst, bounce, n);
+  return S(r);
+}
 // A strided device-to-device copy is ONE kernel launch (libtinycudart/copy2d.cu); anything else - a host side, or the
 // null device, which runs no kernels - is `height` row copies. The row loop was the whole of SD 1.5's host time: one
 // copy-engine batch and one socket round trip per row (docs/SHARED-STATUS.md 2026-09-15). The kernel is loaded once, on
@@ -350,8 +386,9 @@ cudaError_t cudaDeviceGetAttribute(int *v, enum cudaDeviceAttr a, int dev) {
     case cudaDevAttrL2CacheSize: *v = 100663296; break;                                             // 96 MB
     case cudaDevAttrUnifiedAddressing: case cudaDevAttrCanMapHostMemory: case cudaDevAttrConcurrentKernels:
     case cudaDevAttrGpuOverlap: case cudaDevAttrStreamPrioritiesSupported: case cudaDevAttrGlobalL1CacheSupported:
-    case cudaDevAttrLocalL1CacheSupported: case cudaDevAttrComputePreemptionSupported:
-    case cudaDevAttrCanUseHostPointerForRegisteredMem: *v = 1; break;
+    case cudaDevAttrLocalL1CacheSupported: case cudaDevAttrComputePreemptionSupported: *v = 1; break;
+    // registered and mapped host memory has its own GPU address here (cudaHostGetDevicePointer), not the host one
+    case cudaDevAttrCanUseHostPointerForRegisteredMem: *v = 0; break;
     case cudaDevAttrAsyncEngineCount: *v = 1; break;                                                // one copy engine exposed
     case cudaDevAttrSingleToDoublePrecisionPerfRatio: *v = 64; break;
     case cudaDevAttrPciBusId: *v = 1; break;
