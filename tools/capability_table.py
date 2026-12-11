@@ -153,7 +153,7 @@ def page(cap, release):
            "",
            "Those packages are the Strata project's engine for its own desktop app and Terminal, which this repository does not publish. "
            "PolyStrata's setup installs the same engine for these two families; the hardware setup covers is in [INSTALL.md](INSTALL.md#what-you-need). "
-           "The models of PolyStrata's own engine are not on this page: see [the README](../README.md#what-you-need) and each model's page.",
+           "The models of PolyStrata's own engine are not on this page: see [the backend guide](BACKENDS.md#what-runs) and each model's page.",
            "",
            "- **Packaged**: the engine packages in the release for that hardware. Read from the release's file names.",
            "- **Supported**: what these docs commit to. *untested* means a package exists and nothing is claimed.",
